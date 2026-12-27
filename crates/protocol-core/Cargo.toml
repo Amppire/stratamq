@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 bitflags.workspace = true
 bytes.workspace = true
+num_enum.workspace = true
 thiserror.workspace = true
 tokio-util = { version = "0.7", features = ["codec"] }
 strata-types = { path = "../types" }

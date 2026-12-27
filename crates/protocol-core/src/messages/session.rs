@@ -1,4 +1,4 @@
-use crate::{ProtocolError, capabilities::Capabilities};
+use crate::{DemandLimits, ProtocolError, capabilities::Capabilities};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use strata_types::SessionId;
 use uuid::Uuid;
@@ -20,7 +20,7 @@ pub struct WelcomeMessage {
     pub capabilities: Capabilities,
     pub max_frame_bytes: u32,
     pub max_batch_records: u32,
-    pub max_demand_records: u32,
+    pub demand_limits: DemandLimits,
     pub heartbeat_interval: u32,
 }
 
@@ -77,6 +77,8 @@ impl HelloMessage {
 }
 
 impl WelcomeMessage {
+    pub const ENCODED_LEN: usize = 48;
+
     pub fn encode(&self, dst: &mut BytesMut) {
         dst.put_u8(self.version);
         dst.put_slice(&[0u8; 3]);
@@ -84,18 +86,25 @@ impl WelcomeMessage {
         dst.put_u64(self.capabilities.bits());
         dst.put_u32(self.max_frame_bytes);
         dst.put_u32(self.max_batch_records);
-        dst.put_u32(self.max_demand_records);
+        dst.put_u32(self.demand_limits.max_demand_records);
+        dst.put_u32(self.demand_limits.max_demand_bytes);
         dst.put_u32(self.heartbeat_interval);
     }
 
     pub fn decode(src: &mut Bytes) -> Result<Self, ProtocolError> {
-        // 1 (version) + 3 (pad) + 16 (session_id) + 8 (caps) + 4 (frame) + 4 (batch) + 4 (hb) = 44 bytes
-        if src.remaining() < 44 {
+        // 1 (version) + 3 (pad) + 16 (session_id) + 8 (caps) + 4 (frame) + 4 (batch) + 4 (demand_records) + 4 (demand_bytes) + 4 (hb) = 48 bytes
+        if src.remaining() < Self::ENCODED_LEN {
             return Err(ProtocolError::MalformedPayload("Truncated Welcome".into()));
         }
 
         let version = src.get_u8();
-        src.advance(3); // Skip padding
+        let mut reserved = [0u8; 3];
+        src.copy_to_slice(&mut reserved);
+        if reserved != [0u8; 3] {
+            return Err(ProtocolError::MalformedPayload(
+                "reserved bytes must be zero".into(),
+            ));
+        }
 
         let mut session_bytes = [0u8; 16];
         src.copy_to_slice(&mut session_bytes);
@@ -105,6 +114,7 @@ impl WelcomeMessage {
         let max_frame_bytes = src.get_u32();
         let max_batch_records = src.get_u32();
         let max_demand_records = src.get_u32();
+        let max_demand_bytes = src.get_u32();
         let heartbeat_interval = src.get_u32();
 
         Ok(Self {
@@ -113,7 +123,10 @@ impl WelcomeMessage {
             capabilities,
             max_frame_bytes,
             max_batch_records,
-            max_demand_records,
+            demand_limits: DemandLimits {
+                max_demand_records,
+                max_demand_bytes,
+            },
             heartbeat_interval,
         })
     }

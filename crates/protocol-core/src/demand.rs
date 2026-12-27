@@ -1,6 +1,6 @@
 use crate::{error::DemandError, messages::DemandMessage};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DemandLimits {
     pub max_demand_records: u32, // Default: 100,000 records
     pub max_demand_bytes: u32,   // Default: 64 MiB
@@ -43,8 +43,8 @@ impl DemandTracker {
         self.remaining_bytes = demand.max_bytes.min(self.limits.max_demand_bytes);
         self.continuous = demand.continuous;
 
-        self.wait_deadline = if demand.wait > 0 {
-            Some(now.saturating_add(demand.wait as u64))
+        self.wait_deadline = if demand.wait_ms > 0 {
+            Some(now.saturating_add(demand.wait_ms as u64))
         } else {
             None
         };

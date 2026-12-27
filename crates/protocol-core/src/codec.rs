@@ -4,15 +4,19 @@ use tokio_util::codec::{Decoder, Encoder};
 
 pub const DEFAULT_MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024; // 16 MiB
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecLimits {
-    pub max_frame_bytes: u32,
+    /// Maximum payload size accepted from the peer when decoding inbound frames.
+    pub max_recv_frame_bytes: u32,
+    /// Maximum payload size allowed when encoding outbound frames (set to the peer's advertised limit).
+    pub max_send_frame_bytes: u32,
 }
 
 impl Default for CodecLimits {
     fn default() -> Self {
         Self {
-            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_recv_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_send_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
         }
     }
 }
@@ -24,6 +28,15 @@ pub struct FrameCodec {
 impl FrameCodec {
     pub fn new(limits: CodecLimits) -> Self {
         Self { limits }
+    }
+
+    /// Update the outbound frame size limit after receiving the peer's advertised `max_frame_bytes`.
+    pub fn set_max_send_frame_bytes(&mut self, max_send_frame_bytes: u32) {
+        self.limits.max_send_frame_bytes = max_send_frame_bytes;
+    }
+
+    pub fn limits(&self) -> CodecLimits {
+        self.limits
     }
 }
 
@@ -41,10 +54,10 @@ impl Decoder for FrameCodec {
         let header = FrameHeader::decode(&src[..FRAME_HEADER_LEN])?;
 
         // Step 3: Defensive check - reject oversized frames before allocating payload
-        if header.payload_len > self.limits.max_frame_bytes {
+        if header.payload_len > self.limits.max_recv_frame_bytes {
             return Err(ProtocolError::FrameTooLarge {
                 size: header.payload_len,
-                max: self.limits.max_frame_bytes,
+                max: self.limits.max_recv_frame_bytes,
             });
         }
 
@@ -52,7 +65,7 @@ impl Decoder for FrameCodec {
             .checked_add(header.payload_len as usize)
             .ok_or(ProtocolError::FrameTooLarge {
                 size: header.payload_len,
-                max: self.limits.max_frame_bytes,
+                max: self.limits.max_recv_frame_bytes,
             })?;
 
         // Step 4: Wait until the complete payload is in the buffer
@@ -76,12 +89,12 @@ impl Encoder<Frame> for FrameCodec {
         let payload_len =
             u32::try_from(item.payload.len()).map_err(|_| ProtocolError::FrameTooLarge {
                 size: u32::MAX,
-                max: self.limits.max_frame_bytes,
+                max: self.limits.max_send_frame_bytes,
             })?;
-        if payload_len > self.limits.max_frame_bytes {
+        if payload_len > self.limits.max_send_frame_bytes {
             return Err(ProtocolError::FrameTooLarge {
                 size: payload_len,
-                max: self.limits.max_frame_bytes,
+                max: self.limits.max_send_frame_bytes,
             });
         }
         if item.header.payload_len != payload_len {

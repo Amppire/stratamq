@@ -1,19 +1,502 @@
 #[cfg(test)]
 mod tests {
     use crate::{
-        Capabilities, DemandError, DemandLimits, DemandMessage, DemandTracker, HelloMessage,
-        Opcode, ProtocolError, ServerHandshakeConfig, WelcomeMessage, negotiate,
+        Capabilities, CodecLimits, DemandError, DemandLimits, DemandMessage, DemandTracker,
+        FRAME_HEADER_LEN, Frame, FrameCodec, FrameFlags, FrameHeader, HelloMessage,
+        MAX_CLIENT_ID_LEN, Opcode, PROTOCOL_VERSION_DRAFT0, ProtocolError, ServerHandshakeConfig,
+        WelcomeMessage, WindowUpdateMessage, decode_hello_frame, negotiate,
     };
-    use bytes::BytesMut;
+    use bytes::{BufMut, Bytes, BytesMut};
     use strata_types::SessionId;
+    use tokio_util::codec::{Decoder, Encoder};
+
+    // -------------------------------------------------------------------------
+    // Opcode tests
+    // -------------------------------------------------------------------------
 
     #[test]
-    fn check_opcode_mapping() {
-        assert_eq!(Opcode::try_from(0x0004), Ok(Opcode::Ping));
-        assert_eq!(Opcode::Ping as u16, 0x0004);
-        // Ensure 0x0005 (unmapped) is rejected and delivers an error
-        assert_eq!(Opcode::try_from(0x0005), Err(0x0005));
+    fn opcode_known_and_unknown_mappings() {
+        assert_eq!(Opcode::from(0x0004), Opcode::Ping);
+        assert_eq!(u16::from(Opcode::Ping), 0x0004);
+
+        // New Draft 0 registry opcodes
+        for (raw, expected) in [
+            (0x0300, Opcode::CreateReplay),
+            (0x0310, Opcode::BeginOperation),
+            (0x0311, Opcode::CommitOperation),
+            (0x03F0, Opcode::Hint),
+        ] {
+            assert_eq!(Opcode::from(raw), expected);
+            assert_eq!(u16::from(expected), raw);
+        }
+
+        // Unmapped values (e.g. 0x0005, 0x9999) decode to Unknown(raw) and round-trip
+        assert_eq!(Opcode::from(0x0005), Opcode::Unknown(0x0005));
+        assert_eq!(u16::from(Opcode::Unknown(0x0005)), 0x0005);
+        assert_eq!(Opcode::from(0x9999), Opcode::Unknown(0x9999));
+        assert_eq!(u16::from(Opcode::Unknown(0x9999)), 0x9999);
     }
+
+    // -------------------------------------------------------------------------
+    // FrameHeader tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn frame_header_truncated_inputs_error_without_panic() {
+        let valid = [0u8; FRAME_HEADER_LEN];
+        for len in 0..FRAME_HEADER_LEN {
+            let err = FrameHeader::decode(&valid[..len]).unwrap_err();
+            assert!(
+                matches!(err, ProtocolError::MalformedPayload(_)),
+                "expected MalformedPayload for length {len}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_header_roundtrip_with_nonzero_fields() {
+        let header = FrameHeader {
+            version: PROTOCOL_VERSION_DRAFT0,
+            flags: FrameFlags::COMPRESSED | FrameFlags::FIN,
+            opcode: Opcode::PublishBatch,
+            stream_id: 0xDEAD_BEEF,
+            request_id: 0x0123_4567_89AB_CDEF,
+            payload_len: 4096,
+        };
+
+        let mut buf = BytesMut::new();
+        header.encode(&mut buf);
+        assert_eq!(buf.len(), FRAME_HEADER_LEN);
+
+        let decoded = FrameHeader::decode(&buf).expect("header decode should succeed");
+        assert_eq!(decoded, header);
+    }
+
+    #[test]
+    fn frame_header_accepts_unknown_opcode_as_passthrough() {
+        let mut raw = [0u8; FRAME_HEADER_LEN];
+        raw[0] = PROTOCOL_VERSION_DRAFT0;
+        raw[1] = FrameFlags::empty().bits();
+        raw[2..4].copy_from_slice(&0x0005u16.to_be_bytes());
+        raw[4..8].copy_from_slice(&7u32.to_be_bytes());
+        raw[8..16].copy_from_slice(&99u64.to_be_bytes());
+        raw[16..20].copy_from_slice(&12u32.to_be_bytes());
+
+        let decoded = FrameHeader::decode(&raw).expect("unknown opcode should pass through");
+        assert_eq!(decoded.opcode, Opcode::Unknown(0x0005));
+        assert_eq!(decoded.stream_id, 7);
+        assert_eq!(decoded.request_id, 99);
+        assert_eq!(decoded.payload_len, 12);
+    }
+
+    #[test]
+    fn frame_header_rejects_unknown_flags() {
+        let mut raw = [0u8; FRAME_HEADER_LEN];
+        raw[0] = PROTOCOL_VERSION_DRAFT0;
+        raw[1] = 0x80; // Undefined high bit
+        raw[2..4].copy_from_slice(&u16::from(Opcode::Ping).to_be_bytes());
+
+        let err = FrameHeader::decode(&raw).unwrap_err();
+        assert!(matches!(err, ProtocolError::MalformedPayload(_)));
+    }
+
+    #[test]
+    fn frame_header_rejects_nonzero_reserved_bytes() {
+        let mut raw = [0u8; FRAME_HEADER_LEN];
+        raw[0] = PROTOCOL_VERSION_DRAFT0;
+        raw[2..4].copy_from_slice(&u16::from(Opcode::Ping).to_be_bytes());
+        raw[20..24].copy_from_slice(&1u32.to_be_bytes());
+
+        let err = FrameHeader::decode(&raw).unwrap_err();
+        assert!(matches!(err, ProtocolError::MalformedPayload(_)));
+    }
+
+    #[test]
+    fn frame_header_rejects_invalid_version() {
+        let mut raw = [0u8; FRAME_HEADER_LEN];
+        raw[0] = 0x01;
+        raw[2..4].copy_from_slice(&u16::from(Opcode::Hello).to_be_bytes());
+
+        let err = FrameHeader::decode(&raw).unwrap_err();
+        assert_eq!(
+            err,
+            ProtocolError::InvalidVersion {
+                expected: PROTOCOL_VERSION_DRAFT0,
+                actual: 0x01
+            }
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // FrameCodec tests
+    // -------------------------------------------------------------------------
+
+    fn make_frame(opcode: Opcode, stream_id: u32, request_id: u64, payload: &[u8]) -> Frame {
+        Frame {
+            header: FrameHeader {
+                version: PROTOCOL_VERSION_DRAFT0,
+                flags: FrameFlags::empty(),
+                opcode,
+                stream_id,
+                request_id,
+                payload_len: payload.len() as u32,
+            },
+            payload: Bytes::copy_from_slice(payload),
+        }
+    }
+
+    #[test]
+    fn codec_partial_header_waits() {
+        let mut codec = FrameCodec::new(CodecLimits::default());
+        let mut encoded = BytesMut::new();
+        let frame = make_frame(Opcode::Ping, 1, 10, b"hello");
+        codec.encode(frame, &mut encoded).unwrap();
+
+        let mut partial = encoded.split_to(FRAME_HEADER_LEN / 2);
+        assert_eq!(codec.decode(&mut partial).unwrap(), None);
+        assert_eq!(partial.len(), FRAME_HEADER_LEN / 2);
+    }
+
+    #[test]
+    fn codec_header_plus_partial_payload_waits_then_completes() {
+        let mut codec = FrameCodec::new(CodecLimits::default());
+        let frame = make_frame(Opcode::Publish, 2, 42, b"0123456789");
+
+        let mut wire = BytesMut::new();
+        codec.encode(frame.clone(), &mut wire).unwrap();
+
+        // Feed full header + half payload
+        let mut buf = wire.split_to(FRAME_HEADER_LEN + 5);
+        assert_eq!(codec.decode(&mut buf).unwrap(), None);
+
+        // Feed remaining payload
+        buf.extend_from_slice(&wire);
+        let decoded = codec
+            .decode(&mut buf)
+            .unwrap()
+            .expect("full frame should decode");
+        assert_eq!(decoded, frame);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn codec_two_frames_glued_together_decode_both() {
+        let mut codec = FrameCodec::new(CodecLimits::default());
+        let f1 = make_frame(Opcode::Hello, 0, 1, b"first");
+        let f2 = make_frame(Opcode::Demand, 3, 2, b"second-payload");
+
+        let mut buf = BytesMut::new();
+        codec.encode(f1.clone(), &mut buf).unwrap();
+        codec.encode(f2.clone(), &mut buf).unwrap();
+
+        assert_eq!(codec.decode(&mut buf).unwrap(), Some(f1));
+        assert_eq!(codec.decode(&mut buf).unwrap(), Some(f2));
+        assert_eq!(codec.decode(&mut buf).unwrap(), None);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn codec_oversized_header_rejected_immediately() {
+        let mut codec = FrameCodec::new(CodecLimits {
+            max_recv_frame_bytes: 1024,
+            max_send_frame_bytes: 1024,
+        });
+
+        let header = FrameHeader {
+            version: PROTOCOL_VERSION_DRAFT0,
+            flags: FrameFlags::empty(),
+            opcode: Opcode::PublishBatch,
+            stream_id: 1,
+            request_id: 1,
+            payload_len: 2048,
+        };
+        let mut buf = BytesMut::new();
+        header.encode(&mut buf); // Note: no payload bytes provided at all
+
+        let err = codec.decode(&mut buf).unwrap_err();
+        assert_eq!(
+            err,
+            ProtocolError::FrameTooLarge {
+                size: 2048,
+                max: 1024
+            }
+        );
+    }
+
+    #[test]
+    fn codec_encode_decode_roundtrip() {
+        let mut codec = FrameCodec::new(CodecLimits::default());
+        let frame = Frame {
+            header: FrameHeader {
+                version: PROTOCOL_VERSION_DRAFT0,
+                flags: FrameFlags::COMPRESSED | FrameFlags::ERROR,
+                opcode: Opcode::DeliverBatch,
+                stream_id: 99,
+                request_id: 123456,
+                payload_len: 11,
+            },
+            payload: Bytes::from_static(b"batch-bytes"),
+        };
+
+        let mut buf = BytesMut::new();
+        codec.encode(frame.clone(), &mut buf).unwrap();
+        let decoded = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn codec_encode_mismatched_length_rejected() {
+        let mut codec = FrameCodec::new(CodecLimits::default());
+        let bad_frame = Frame {
+            header: FrameHeader {
+                version: PROTOCOL_VERSION_DRAFT0,
+                flags: FrameFlags::empty(),
+                opcode: Opcode::Publish,
+                stream_id: 1,
+                request_id: 1,
+                payload_len: 100, // Mismatch: payload is only 5 bytes
+            },
+            payload: Bytes::from_static(b"short"),
+        };
+
+        let mut dst = BytesMut::new();
+        let err = codec.encode(bad_frame, &mut dst).unwrap_err();
+        assert!(matches!(err, ProtocolError::MalformedPayload(_)));
+        assert!(dst.is_empty());
+    }
+
+    #[test]
+    fn codec_enforces_independent_send_and_recv_limits() {
+        let mut codec = FrameCodec::new(CodecLimits {
+            max_recv_frame_bytes: 1024,
+            max_send_frame_bytes: 16,
+        });
+
+        // Outbound frame of 32 bytes exceeds peer's advertised send limit (16)
+        let outbound = make_frame(Opcode::Publish, 1, 1, &[0xAB; 32]);
+        let mut dst = BytesMut::new();
+        assert_eq!(
+            codec.encode(outbound.clone(), &mut dst).unwrap_err(),
+            ProtocolError::FrameTooLarge { size: 32, max: 16 }
+        );
+
+        // Inbound frame of 32 bytes is allowed under our recv limit (1024)
+        let mut peer_codec = FrameCodec::new(CodecLimits {
+            max_recv_frame_bytes: 1024,
+            max_send_frame_bytes: 1024,
+        });
+        let mut wire = BytesMut::new();
+        peer_codec.encode(outbound.clone(), &mut wire).unwrap();
+        assert_eq!(codec.decode(&mut wire).unwrap(), Some(outbound.clone()));
+
+        // Updating peer limit allows outbound frame
+        codec.set_max_send_frame_bytes(64);
+        assert!(codec.encode(outbound, &mut dst).is_ok());
+    }
+
+    #[test]
+    fn codec_and_header_random_garbage_never_panics() {
+        let mut codec = FrameCodec::new(CodecLimits {
+            max_recv_frame_bytes: 4096,
+            max_send_frame_bytes: 4096,
+        });
+
+        // Deterministic PRNG (xorshift64) to exercise arbitrary inputs without external crates
+        let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut next_byte = || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0xFF) as u8
+        };
+
+        for iter in 0..500 {
+            let len = (iter % 96) + 1;
+            let raw: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+            let _ = FrameHeader::decode(&raw);
+
+            let mut buf = BytesMut::from(raw.as_slice());
+            let _ = codec.decode(&mut buf);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Message tests (Hello, Welcome, Demand, WindowUpdate)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn hello_message_roundtrip_and_edge_cases() {
+        // Normal round-trip
+        let hello = HelloMessage {
+            version: 0,
+            compression: 1,
+            client_id: "worker-alpha".into(),
+            capabilities: Capabilities::BATCH_PUBLISH | Capabilities::DEMAND_WINDOW,
+        };
+        let mut buf = BytesMut::new();
+        hello.encode(&mut buf).unwrap();
+        let mut bytes = buf.freeze();
+        assert_eq!(HelloMessage::decode(&mut bytes).unwrap(), hello);
+
+        // Exact 256-byte client_id succeeds
+        let max_id_hello = HelloMessage {
+            version: 0,
+            compression: 0,
+            client_id: "a".repeat(MAX_CLIENT_ID_LEN),
+            capabilities: Capabilities::empty(),
+        };
+        let mut buf = BytesMut::new();
+        max_id_hello.encode(&mut buf).unwrap();
+        let mut bytes = buf.freeze();
+        assert_eq!(HelloMessage::decode(&mut bytes).unwrap(), max_id_hello);
+
+        // 257-byte client_id rejected on encode
+        let too_long = HelloMessage {
+            version: 0,
+            compression: 0,
+            client_id: "a".repeat(MAX_CLIENT_ID_LEN + 1),
+            capabilities: Capabilities::empty(),
+        };
+        let mut buf = BytesMut::new();
+        assert_eq!(
+            too_long.encode(&mut buf).unwrap_err(),
+            ProtocolError::ClientIdTooLong {
+                len: MAX_CLIENT_ID_LEN + 1,
+                max: MAX_CLIENT_ID_LEN
+            }
+        );
+
+        // 257-byte client_id rejected on decode
+        let mut wire = BytesMut::new();
+        wire.put_u8(0);
+        wire.put_u8(0);
+        wire.put_u16((MAX_CLIENT_ID_LEN + 1) as u16);
+        wire.put_slice(&vec![b'a'; MAX_CLIENT_ID_LEN + 1]);
+        wire.put_u64(0);
+        let mut bytes = wire.freeze();
+        assert_eq!(
+            HelloMessage::decode(&mut bytes).unwrap_err(),
+            ProtocolError::ClientIdTooLong {
+                len: MAX_CLIENT_ID_LEN + 1,
+                max: MAX_CLIENT_ID_LEN
+            }
+        );
+
+        // Invalid UTF-8 rejected on decode
+        let mut invalid_utf8 = BytesMut::new();
+        invalid_utf8.put_u8(0);
+        invalid_utf8.put_u8(0);
+        invalid_utf8.put_u16(3);
+        invalid_utf8.put_slice(&[0xFF, 0xFE, 0xFD]);
+        invalid_utf8.put_u64(0);
+        let mut bytes = invalid_utf8.freeze();
+        assert!(matches!(
+            HelloMessage::decode(&mut bytes).unwrap_err(),
+            ProtocolError::MalformedPayload(_)
+        ));
+
+        // Truncated header (< 4 bytes) and truncated body rejected
+        let mut short = Bytes::from_static(&[0, 0, 0]);
+        assert!(matches!(
+            HelloMessage::decode(&mut short).unwrap_err(),
+            ProtocolError::MalformedPayload(_)
+        ));
+
+        let mut trunc_body = BytesMut::new();
+        trunc_body.put_u8(0);
+        trunc_body.put_u8(0);
+        trunc_body.put_u16(5);
+        trunc_body.put_slice(b"abc"); // missing 2 id bytes + 8 cap bytes
+        let mut bytes = trunc_body.freeze();
+        assert!(matches!(
+            HelloMessage::decode(&mut bytes).unwrap_err(),
+            ProtocolError::MalformedPayload(_)
+        ));
+    }
+
+    #[test]
+    fn welcome_message_roundtrip_preserves_session_id_and_demand_limits() {
+        let session_id = SessionId::new();
+        let welcome = WelcomeMessage {
+            version: 0,
+            session_id,
+            capabilities: Capabilities::BATCH_PUBLISH | Capabilities::WORK_LEASES,
+            max_frame_bytes: 4 * 1024 * 1024,
+            max_batch_records: 5000,
+            demand_limits: DemandLimits {
+                max_demand_records: 2500,
+                max_demand_bytes: 16 * 1024 * 1024,
+            },
+            heartbeat_interval: 15000,
+        };
+
+        let mut buf = BytesMut::new();
+        welcome.encode(&mut buf);
+        assert_eq!(buf.len(), WelcomeMessage::ENCODED_LEN);
+
+        let mut bytes = buf.freeze();
+        let decoded = WelcomeMessage::decode(&mut bytes).expect("decode should succeed");
+        assert_eq!(decoded, welcome);
+
+        // Non-zero reserved padding rejected
+        let mut bad = BytesMut::new();
+        welcome.encode(&mut bad);
+        bad[1] = 0x01;
+        let mut bytes = bad.freeze();
+        assert!(matches!(
+            WelcomeMessage::decode(&mut bytes).unwrap_err(),
+            ProtocolError::MalformedPayload(_)
+        ));
+    }
+
+    #[test]
+    fn demand_and_window_update_roundtrip() {
+        let demand = DemandMessage {
+            max_records: 500,
+            max_bytes: 1024 * 1024,
+            wait_ms: 2500,
+            continuous: true,
+        };
+        let mut buf = BytesMut::new();
+        demand.encode(&mut buf);
+        assert_eq!(buf.len(), 16);
+
+        let mut bytes = buf.freeze();
+        assert_eq!(DemandMessage::decode(&mut bytes).unwrap(), demand);
+
+        // Non-zero reserved bytes rejected
+        let mut bad = BytesMut::new();
+        demand.encode(&mut bad);
+        bad[15] = 0xFF;
+        let mut bytes = bad.freeze();
+        assert!(matches!(
+            DemandMessage::decode(&mut bytes).unwrap_err(),
+            ProtocolError::MalformedPayload(_)
+        ));
+
+        // WindowUpdate round-trip
+        let update = WindowUpdateMessage {
+            additional_records: 128,
+            additional_bytes: 65_536,
+        };
+        let mut buf = BytesMut::new();
+        update.encode(&mut buf);
+        assert_eq!(buf.len(), 8);
+
+        let mut bytes = buf.freeze();
+        assert_eq!(WindowUpdateMessage::decode(&mut bytes).unwrap(), update);
+
+        // Truncated WindowUpdate rejected
+        let mut short = Bytes::from_static(&[0; 7]);
+        assert!(matches!(
+            WindowUpdateMessage::decode(&mut short).unwrap_err(),
+            ProtocolError::MalformedPayload(_)
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // DemandTracker tests
+    // -------------------------------------------------------------------------
 
     #[test]
     fn credit_exhaustion_halts_delivery() {
@@ -21,7 +504,7 @@ mod tests {
         let demand = DemandMessage {
             max_records: 10,
             max_bytes: 1000,
-            wait: 5000,
+            wait_ms: 5000,
             continuous: true,
         };
         tracker.grant(demand, 1000);
@@ -45,7 +528,7 @@ mod tests {
             DemandMessage {
                 max_records: 5,
                 max_bytes: 500,
-                wait: 0,
+                wait_ms: 0,
                 continuous: false,
             },
             1000,
@@ -69,29 +552,23 @@ mod tests {
         assert_eq!(tracker.remaining_bytes(), 50_000);
     }
 
+    // -------------------------------------------------------------------------
+    // Handshake tests
+    // -------------------------------------------------------------------------
+
     #[test]
-    fn welcome_message_roundtrip_preserves_session_id() {
-        let session_id = SessionId::new();
-        let welcome = WelcomeMessage {
-            version: 0,
-            session_id,
-            capabilities: Capabilities::BATCH_PUBLISH | Capabilities::WORK_LEASES,
-            max_frame_bytes: 4 * 1024 * 1024,
-            max_batch_records: 5000,
-            max_demand_records: 2500,
-            heartbeat_interval: 15000,
-        };
+    fn handshake_rejects_non_hello_first_frame() {
+        let unknown_frame = make_frame(Opcode::Unknown(0x0005), 0, 1, &[]);
+        assert_eq!(
+            decode_hello_frame(&unknown_frame).unwrap_err(),
+            ProtocolError::InvalidOpcode { opcode: 0x0005 }
+        );
 
-        let mut buf = BytesMut::new();
-        welcome.encode(&mut buf);
-        assert_eq!(buf.len(), 44);
-
-        let mut bytes = buf.freeze();
-        let decoded = WelcomeMessage::decode(&mut bytes).expect("decode should succeed");
-
-        assert_eq!(decoded.session_id, session_id);
-        assert_eq!(decoded.capabilities, welcome.capabilities);
-        assert_eq!(decoded.max_demand_records, welcome.max_demand_records);
+        let ping_frame = make_frame(Opcode::Ping, 0, 1, &[]);
+        assert_eq!(
+            decode_hello_frame(&ping_frame).unwrap_err(),
+            ProtocolError::InvalidOpcode { opcode: 0x0004 }
+        );
     }
 
     #[test]
@@ -102,7 +579,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Client asks for BATCH_PUBLISH + ATOMIC_OPS + an unassigned bit (1 << 35)
         let requested = Capabilities::BATCH_PUBLISH | Capabilities::ATOMIC_OPS;
         let hello = HelloMessage {
             version: 0,
@@ -112,12 +588,12 @@ mod tests {
         };
 
         let welcome = negotiate(&hello, &config).expect("handshake should succeed");
-        // Server only grants BATCH_PUBLISH (the intersection)
         assert_eq!(welcome.capabilities, Capabilities::BATCH_PUBLISH);
+        assert_eq!(welcome.demand_limits, config.demand_limits);
     }
 
     #[test]
-    fn incompatible_version_rejected() {
+    fn invalid_version_rejected() {
         let config = ServerHandshakeConfig::default();
         let hello = HelloMessage {
             version: 0x05, // Different from Draft 0
@@ -127,12 +603,12 @@ mod tests {
         };
 
         let err = negotiate(&hello, &config).unwrap_err();
-        assert!(matches!(
+        assert_eq!(
             err,
-            ProtocolError::IncompatibleVersion {
+            ProtocolError::InvalidVersion {
                 expected: 0,
                 actual: 5
             }
-        ));
+        );
     }
 }

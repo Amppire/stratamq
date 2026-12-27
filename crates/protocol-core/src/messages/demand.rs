@@ -5,7 +5,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 pub struct DemandMessage {
     pub max_records: u32,
     pub max_bytes: u32,
-    pub wait: u32,
+    pub wait_ms: u32,
     pub continuous: bool,
 }
 
@@ -19,7 +19,7 @@ impl DemandMessage {
     pub fn encode(&self, dst: &mut BytesMut) {
         dst.put_u32(self.max_records);
         dst.put_u32(self.max_bytes);
-        dst.put_u32(self.wait);
+        dst.put_u32(self.wait_ms);
         dst.put_u8(if self.continuous { 1 } else { 0 });
         dst.put_slice(&[0u8; 3]); // Reserved padding
     }
@@ -32,21 +32,21 @@ impl DemandMessage {
         }
         let max_records = src.get_u32();
         let max_bytes = src.get_u32();
-        let wait = src.get_u32();
+        let wait_ms = src.get_u32();
         let continuous = src.get_u8() != 0;
         let mut reserved = [0u8; 3];
         src.copy_to_slice(&mut reserved);
 
         if reserved != [0u8; 3] {
             return Err(ProtocolError::MalformedPayload(
-                "Non-zero reserved bytes in DemandMessage".into(),
+                "reserved bytes must be zero".into(),
             ));
         }
 
         Ok(Self {
             max_records,
             max_bytes,
-            wait,
+            wait_ms,
             continuous,
         })
     }

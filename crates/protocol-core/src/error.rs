@@ -5,11 +5,8 @@ pub enum ProtocolError {
     #[error("Frame payload size {size} exceeds maximum allowable limit {max}")]
     FrameTooLarge { size: u32, max: u32 },
 
-    #[error("Unsupported protocol version: {version}")]
-    UnsupportedVersion { version: u8 },
-
-    #[error("Incompatible protocol version. Expected {expected}, got {actual}")]
-    IncompatibleVersion { expected: u8, actual: u8 },
+    #[error("Invalid protocol version. Expected {expected}, got {actual}")]
+    InvalidVersion { expected: u8, actual: u8 },
 
     #[error("Unknown or invalid opcode: 0x{opcode:04X}")]
     InvalidOpcode { opcode: u16 },

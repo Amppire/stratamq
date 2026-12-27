@@ -1,5 +1,7 @@
+use num_enum::{FromPrimitive, IntoPrimitive};
+
 #[repr(u16)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IntoPrimitive, FromPrimitive)]
 pub enum Opcode {
     Hello = 0x0001,
     Welcome = 0x0002,
@@ -25,37 +27,7 @@ pub enum Opcode {
     Hint = 0x03F0,
     Error = 0x7FFE,
     Goaway = 0x7FFF,
-}
-
-impl TryFrom<u16> for Opcode {
-    type Error = u16;
-    fn try_from(val: u16) -> Result<Self, u16> {
-        match val {
-            0x0001 => Ok(Self::Hello),
-            0x0002 => Ok(Self::Welcome),
-            0x0003 => Ok(Self::Auth),
-            0x0004 => Ok(Self::Ping),
-            0x0010 => Ok(Self::Metadata),
-            0x0100 => Ok(Self::Publish),
-            0x0101 => Ok(Self::PublishBatch),
-            0x0102 => Ok(Self::PublishResult),
-            0x0200 => Ok(Self::Subscribe),
-            0x0201 => Ok(Self::Subscribed),
-            0x0210 => Ok(Self::Demand),
-            0x0211 => Ok(Self::WindowUpdate),
-            0x0220 => Ok(Self::DeliverBatch),
-            0x0230 => Ok(Self::AckBatch),
-            0x0231 => Ok(Self::Nack),
-            0x0232 => Ok(Self::ExtendLease),
-            0x0240 => Ok(Self::Seek),
-            0x0241 => Ok(Self::CommitCursor),
-            0x0300 => Ok(Self::CreateReplay),
-            0x0310 => Ok(Self::BeginOperation),
-            0x0311 => Ok(Self::CommitOperation),
-            0x03F0 => Ok(Self::Hint),
-            0x7FFE => Ok(Self::Error),
-            0x7FFF => Ok(Self::Goaway),
-            unknown => Err(unknown),
-        }
-    }
+    /// Constructed only by decode for unmapped values; never build directly.
+    #[num_enum(catch_all)]
+    Unknown(u16),
 }
