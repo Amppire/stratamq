@@ -82,24 +82,40 @@ Client                               Server
 
 ## 5. Frame Model
 
+Every NMP Draft 0 frame begins with an explicit **24-byte big-endian header**. Implementations MUST serialize and deserialize each field explicitly in network byte order; no `#[repr(C)]` struct memory layout or ABI padding may be serialized directly.
+
 ```
-FrameHeader Draft 0 (24 bytes)
+FrameHeader Draft 0 (24 bytes, big-endian)
 ┌───────────────┬───────────────┬───────────────────────────────┐
-│ version (u8)  │  flags (u8)   │         opcode (u16)          │
+│ version (u8)  │  flags (u8)   │         opcode (u16)          │  bytes 0..4
 ├───────────────┴───────────────┴───────────────────────────────┤
-│                         stream_id (u32)                       │
+│                         stream_id (u32)                       │  bytes 4..8
 ├───────────────────────────────────────────────────────────────┤
-│                        request_id (u64)                       │
+│                        request_id (u64)                       │  bytes 8..16
 ├───────────────────────────────────────────────────────────────┤
-│                       payload_len (u32)                       │
+│                       payload_len (u32)                       │  bytes 16..20
 ├───────────────────────────────────────────────────────────────┤
-│ payload bytes [payload_len]                                   │
+│                        reserved (u32)                         │  bytes 20..24
+├───────────────────────────────────────────────────────────────┤
+│ payload bytes [payload_len]                                   │  bytes 24..24+payload_len
 └───────────────────────────────────────────────────────────────┘
 ```
 
-- `stream_id`: Identifies the logical multiplexed session or subscription.
-- `request_id`: Correlates asynchronous request/response operations.
-- `payload_len`: Validated against `max_frame_bytes` before allocation.
+### 5.1. Field Semantics and Fail-Closed Validation
+- `version (u8)`: Protocol version (`0x00` for Draft 0). Non-`0x00` values fail closed with `INVALID_VERSION` (connection-fatal; triggers `GOAWAY`).
+- `flags (u8)`: Bitflags defined in Draft 0:
+  - `0x01` (`COMPRESSED`): Payload is compressed using a negotiated codec.
+  - `0x02` (`ERROR`): Frame carries an error or rejection diagnostic payload.
+  - `0x04` (`FIN`): Terminal frame for the logical stream or connection (`GOAWAY`).
+  - Bits `3..7` (`0xF8`) are reserved and MUST be `0`. Any unknown flag bit fails closed with `MALFORMED_FRAME` (connection-fatal).
+- `opcode (u16)`: NMP operation code (see Appendix A).
+  - During the initial handshake, any opcode other than `HELLO (0x0001)` fails closed with `INVALID_OPCODE` + `GOAWAY` and closes the connection.
+  - After handshake, frames are self-delimiting via `payload_len`; unmapped opcodes are decoded as `Unknown(u16)` and rejected by the dispatcher with a request-scoped `ERROR (UNSUPPORTED_OPCODE)` on the same `(stream_id, request_id)` without tearing down the connection.
+- `stream_id (u32)`: Identifies the logical multiplexed stream (`0` = session control; `> 0` = data/subscription stream).
+- `request_id (u64)`: Correlates asynchronous request/response operations.
+- `payload_len (u32)`: Validated against `max_recv_frame_bytes` before allocating payload buffers. Exceeding the limit fails closed with `FRAME_TOO_LARGE` (connection-fatal). Total frame length (`24 + payload_len`) MUST use checked arithmetic.
+- `reserved (u32)`: Bytes `20..23` MUST encode as `0x0000_0000` in Draft 0. Non-zero values MUST be rejected with `MALFORMED_FRAME` (`"reserved bytes must be zero"`) unless explicitly negotiated by a future protocol version.
+- **Truncated EOF**: Closing the transport stream with partial header or payload bytes remaining MUST produce a structured `MALFORMED_FRAME` truncation error rather than a generic I/O error.
 
 ---
 
@@ -115,6 +131,8 @@ FrameHeader Draft 0 (24 bytes)
 | `atomic_ops` | `0x0020` | Broker-local atomic consume/publish/ACK operations |
 | `compression_lz4`| `0x0040` | LZ4 batch compression supported |
 | `compression_zstd`| `0x0080`| Zstandard batch compression supported |
+| `quic_transport` | `0x0100` | QUIC transport binding supported |
+| `session_resumption` | `0x0200` | *Reserved (deferred to Phase P2, #46)*: durable session resumption across reconnect |
 
 ---
 
@@ -123,20 +141,40 @@ FrameHeader Draft 0 (24 bytes)
 The binary format for data frames and disk segments:
 
 ```
-RecordBatchV0
-  u32 total_len
-  u8  format_version (0x00)
-  u8  flags
-  u8  compression (0 = None, 1 = LZ4, 2 = Zstd)
-  u8  reserved
-  u32 record_count
-  u64 producer_id
+RecordBatchV0 (44-byte big-endian header + stored record bytes)
+  u32 total_len          // header (44) + stored payload bytes (<= 16 MiB)
+  u8  format_version     // 0x00
+  u8  flags              // bit 0: has_subject, bit 1: is_transactional, bit 2: has_committed_ids
+  u8  compression        // 0 = None, 1 = LZ4, 2 = Zstd
+  u8  reserved           // 0x00
+  u32 record_count       // <= 10,000
+  u64 producer_id        // wire producer handle (0 = untracked)
   u32 producer_epoch
   u64 first_sequence
   u64 first_timestamp
-  u32 crc32c
+  u32 crc32c             // Castagnoli CRC32C over stored (compressed) record bytes
   bytes records[]
 ```
+
+### 7.1. Frozen Committed Record Identity & Wire/Storage Batch Contract (#32)
+
+Every committed record in StrataMQ carries a globally unique, k-sortable UUIDv7 `RecordId` (ADR-015) that MUST remain identical across commit, WAL recovery, segment roll, compaction, object-tier movement, replay, and redelivery. A decoder MUST NOT mint fresh random IDs when reading committed storage or delivery batches.
+
+#### Decision Candidates Evaluated
+1. **Explicit `RecordId` in committed record entries via versioned flag (Selected)**:
+   - Publication batches (`PUBLISH_BATCH`) omit `RecordId` (`batch.flags` bit 2 `HAS_COMMITTED_IDS = 0`, entry flag bit 3 `ENTRY_FLAG_HAS_RECORD_ID = 0`).
+   - Committed batches persisted in the WAL/segments and sent in `DELIVER_BATCH` set `HAS_COMMITTED_IDS = 1` / `ENTRY_FLAG_HAS_RECORD_ID = 1` and encode the broker-assigned 16-byte UUIDv7 `RecordId` inside each record entry.
+2. **Derive `RecordId` from `(journal_id, position)`**: Rejected — breaks UUIDv7 timestamp-ordering and global k-sortability properties required by ADR-015 and couples public identity to physical position layout.
+3. **Durable side index for `RecordId`s**: Rejected — adds a second write/recovery artifact that must remain atomically synchronized with every WAL append, segment roll, and object upload.
+4. **Completely separate publication vs. committed batch formats**: Evaluated alongside Candidate 1 in ADR-P0-007 (shared vs. normalized tournament); Candidate 1 allows both zero-copy committed storage-to-delivery passthrough AND normalized ingress transformation while preserving identical identity semantics.
+
+#### Normative Identity Rules
+- **Assignment Point**: The broker mints UUIDv7 `RecordId`s exactly once during commit inside the owning storage group's commit domain, atomically with subject revision advancement.
+- **Publish vs. Delivery Layout**: `PUBLISH_BATCH` carries uncommitted entries without `RecordId`; `PUBLISH_RESULT` returns the broker-assigned `RecordId`s and achieved durability; committed WAL/segment batches and `DELIVER_BATCH` carry those exact 16-byte `RecordId`s in each entry (`ENTRY_FLAG_HAS_RECORD_ID = 1`).
+- **WAL & Segment Recovery**: Recovery decodes the stored `RecordId` directly from each committed entry — never minting new IDs — so recovery tests MUST assert `RecordId` equality rather than content-only equality.
+- **Seek-by-`RecordId`**: Segments maintain sparse `(first_record_id, file_offset)` index entries; because UUIDv7 IDs are monotonic within a journal's commit order, binary search locates the target segment and block, followed by a bounded scan (or tail WAL scan for active entries).
+- **Compaction & Object-Tier Movement**: Compaction and cold archival copy committed entries verbatim with their `RecordId`s and logical positions preserved.
+- **ADR-P0-007 Gate**: The shared-versus-normalized codec tournament MUST benchmark both candidates with identical committed `RecordId` persistence and delivery semantics; ADR-P0-007 cannot transition to `Accepted` until this invariant is satisfied.
 
 ---
 
@@ -233,7 +271,62 @@ Stale generation attempts receive `STALE_LEASE` (error `0x0041`) and are determi
 
 ---
 
-## 15. Draft Opcode Registry
+## 15. Flow Control and Throttling
+
+### 15.1. Graceful Shutdown and `GOAWAY (0x7FFF)`
+- Either peer may initiate graceful teardown by sending `GOAWAY (0x7FFF)` on `stream_id = 0` with `flags = FIN` (or `ERROR | FIN` on fatal protocol rejection).
+- **Drain Sequence**:
+  1. The sender transmits `GOAWAY` carrying the last accepted `(stream_id, request_id)` (or `0, 0` during server-wide shutdown) and an optional UTF-8 diagnostic message bounded to the effective outbound `max_send_frame_bytes` (truncated only at a valid UTF-8 character boundary).
+  2. The sender drains already-accepted in-flight requests up to a bounded teardown deadline (`shutdown_timeout`), then flushes and closes the transport.
+  3. Any new request frames received from a peer after `GOAWAY` has been sent MUST be ignored or rejected without mutating broker state.
+  4. Clients receiving `GOAWAY` MUST stop initiating new requests on that connection, reconnect to open a new session, and retry eligible idempotent operations.
+
+### 15.2. Throttling and Backpressure Hints
+- When broker resource budgets (CPU, WAL write queue, memory, or connection in-flight cap) are saturated, the broker responds with `SERVER_BUSY (0x0050)` (retryable, request-scoped) and/or emits `HINT (0x03F0)` carrying a `retry_after_ms: u32` backoff guidance.
+- Per-connection in-flight dispatch concurrency and outbound write queues are strictly bounded (ADR-006); slow-reading peers experience transport backpressure rather than unbounded broker memory growth.
+
+---
+
+## 16. Errors and Retries
+
+### 16.1. Error Payload and Correlation
+- Every `ERROR (0x7FFE)` frame carries `flags = ERROR`, echoes the originating `(stream_id, request_id)` for deterministic client correlation, and encodes:
+  - `error_code (u16)`: Canonical Draft 0 code from the table below.
+  - `retryable (u8)`: `0 = non-retryable`, `1 = retryable`.
+  - `retry_after_ms (u32)`: Optional backoff hint (`0` if none).
+  - `message (UTF-8 bytes)`: Optional human-readable diagnostic, strictly bounded to the peer's `max_send_frame_bytes` (truncated only at a UTF-8 character boundary).
+
+### 16.2. Normative Draft 0 Error Classification
+
+| Code | Name | Scope | Retryable | Trigger / Semantics |
+|---|---|---|---|---|
+| `0x0001` | `INVALID_VERSION` | Connection-fatal (`GOAWAY`) | No | Unsupported frame or `HELLO` version |
+| `0x0002` | `MALFORMED_FRAME` | Connection-fatal (`GOAWAY`) | No | Truncated frame/EOF, unknown flags, non-zero reserved bytes, mismatched length |
+| `0x0003` | `FRAME_TOO_LARGE` | Connection-fatal (`GOAWAY`) | No | `payload_len > max_recv_frame_bytes` |
+| `0x0004` | `INVALID_OPCODE` | Connection-fatal (handshake) / Request-scoped | No | Non-`HELLO` first frame (fatal) or `HELLO` sent twice |
+| `0x0005` | `UNSUPPORTED_OPCODE` | Request-scoped (`ERROR`) | No | Unmapped `Opcode::Unknown(u16)` post-handshake; connection stays alive |
+| `0x0010` | `MALFORMED_PAYLOAD` | Request-scoped (`ERROR`) | No | Invalid UTF-8, bad `RecordBatchV0` header, non-canonical bool, bad CRC32C |
+| `0x0011` | `BATCH_TOO_LARGE` | Request-scoped (`ERROR`) | No | Record count exceeds `max_batch_records` or single record exceeds `MAX_TOTAL_LEN` |
+| `0x0020` | `REVISION_CONFLICT` | Request-scoped (`ERROR`) | No (re-read) | `ExpectedRevision` OCC mismatch on subject append |
+| `0x0021` | `REVISION_WITHOUT_SUBJECT` | Request-scoped (`ERROR`) | No | Non-`Any` `ExpectedRevision` supplied without a subject |
+| `0x0030` | `WINDOW_NOT_OPEN` | Stream-fatal / Request-scoped | No | `WINDOW_UPDATE` received before `DEMAND` opened a window |
+| `0x0031` | `WINDOW_EXPIRED` | Request-scoped (`ERROR`) | Yes (new `DEMAND`) | `WINDOW_UPDATE` or delivery attempted after `wait_ms` deadline elapsed |
+| `0x0032` | `POSITION_EXPIRED` | Stream-fatal / Request-scoped | No (re-seek) | Requested cursor or replay position has aged out past retention floor (#33) |
+| `0x0041` | `STALE_LEASE` | Request-scoped (`ERROR`) | No | `ACK_BATCH`/`NACK`/`EXTEND_LEASE` with stale generation, wrong lease ID, or expired lease |
+| `0x0050` | `SERVER_BUSY` | Request-scoped (`ERROR`) | Yes | Broker throttled due to saturation; honor `retry_after_ms` |
+| `0x0051` | `INTERNAL_ERROR` | Request-scoped (`ERROR`) | Yes | Unexpected transient broker failure |
+
+### 16.3. Reconnection and Duplicate Request Semantics
+- **New Session on Reconnect**: Every reconnect starts a fresh transport session (`HELLO` → `WELCOME` with a new `SessionId`) unless `session_resumption (0x0200)` is negotiated in a future phase.
+- **Ephemeral Connection State**: Active logical `stream_id` registrations and in-flight `DemandTracker` credit windows are scoped to the transport session and do **not** silently transfer across reconnects; clients re-open streams and issue fresh `DEMAND` grants.
+- **Durable Broker State**: Committed journal records, subject revisions, and durable subscription cursors (`COMMIT_CURSOR`) survive reconnects as broker state.
+- **Work Lease Fencing**: In-flight work leases remain fenced by `(lease_id, generation)` across reconnects. A reconnected worker may ACK a still-valid lease if it presents the matching `(record_id, lease_id, generation)` before expiry; once expired and redelivered, stale generations are deterministically rejected with `STALE_LEASE (0x0041)`.
+- **Duplicate Publish Retries**: Producers retrying a `PUBLISH_BATCH` after a disconnect or timeout reuse `(producer_id, producer_epoch, first_sequence)`. When the batch was already committed, the broker returns the prior `PUBLISH_RESULT` with `deduplicated = true` and the original broker-assigned `RecordId`s without duplicating records.
+- **Session Resumption Deferral**: Durable session resumption is explicitly deferred to **Phase P2 (Issue #46)** behind reserved capability bit `0x0200`.
+
+---
+
+## Appendix A. Draft Opcode Registry
 
 | Opcode | Name | Direction | Category |
 |---|---|---|---|
