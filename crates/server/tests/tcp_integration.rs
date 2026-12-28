@@ -4,8 +4,9 @@ use std::net::SocketAddr;
 use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use protocol_core::{
-    Capabilities, CodecLimits, DemandMessage, Frame, FrameCodec, FrameFlags, FrameHeader,
-    HelloMessage, Opcode, PROTOCOL_VERSION_DRAFT0, WelcomeMessage,
+    Capabilities, CodecLimits, DEFAULT_MAX_FRAME_BYTES, DemandMessage, Frame, FrameCodec,
+    FrameFlags, FrameHeader, HelloMessage, Opcode, PROTOCOL_VERSION_DRAFT0, ServerHandshakeConfig,
+    WelcomeMessage,
 };
 use server::router::{AckBatchPayload, AckEntry, MetadataPayload, PublishResultPayload};
 use server::{ServerConfig, start_server};
@@ -407,4 +408,200 @@ async fn server_shutdown_notifies_connected_clients_with_goaway() {
     assert!(client.next().await.is_none());
 
     shutdown_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_server_handle_triggers_clean_shutdown() {
+    let server = start_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let (mut client, _) = connect_and_handshake(server.local_addr(), "drop-test-client").await;
+
+    // Dropping the handle closes the shutdown watch sender; loops must exit instead of spinning.
+    drop(server);
+
+    let goaway = client.next().await.unwrap().unwrap();
+    assert_eq!(goaway.header.opcode, Opcode::Goaway);
+    assert!(client.next().await.is_none());
+}
+
+#[tokio::test]
+async fn publish_batch_enforces_configured_max_batch_records() {
+    let server = start_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        handshake: ServerHandshakeConfig {
+            max_batch_records: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let (mut client, _) = connect_and_handshake(server.local_addr(), "batch-cap-client").await;
+
+    let batch = RecordBatchV0 {
+        producer_id: 1,
+        producer_epoch: 1,
+        first_sequence: 0,
+        first_timestamp: 1_000,
+        is_transactional: false,
+        records: vec![
+            ProposedRecord::new("a").commit(1_000, None),
+            ProposedRecord::new("b").commit(1_001, None),
+        ],
+    };
+    let encoded = Bytes::from(batch.encode(CompressionCodec::None).unwrap());
+    client
+        .send(make_frame(Opcode::PublishBatch, 1, 5, encoded))
+        .await
+        .unwrap();
+
+    let resp = client.next().await.unwrap().unwrap();
+    assert_eq!(resp.header.opcode, Opcode::Error);
+    assert_eq!(resp.header.request_id, 5);
+    assert!(server.broker().journal.read().await.is_empty());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn publish_rejects_record_exceeding_delivery_batch_limit() {
+    use server::router::{BrokerState, DispatchOutcome, dispatch_frame};
+    use server::session::SessionState;
+    use std::sync::Arc;
+    use strata_types::SystemClock;
+    use tokio::sync::Mutex;
+
+    let broker = BrokerState::new(ServerHandshakeConfig::default(), Arc::new(SystemClock));
+    let hello = HelloMessage {
+        version: PROTOCOL_VERSION_DRAFT0,
+        compression: 0,
+        client_id: "oversize-pub".into(),
+        capabilities: Capabilities::BATCH_PUBLISH | Capabilities::DEMAND_WINDOW,
+    };
+    let welcome = protocol_core::negotiate(&hello, &broker.handshake_config).unwrap();
+    let session = Arc::new(Mutex::new(SessionState::from_handshake(&hello, &welcome)));
+
+    // A full 16 MiB payload fits the frame codec but exceeds RecordBatchV0 MAX_TOTAL_LEN once framed.
+    let max_payload = Bytes::from(vec![0xAA; DEFAULT_MAX_FRAME_BYTES as usize]);
+    let frame = make_frame(Opcode::Publish, 1, 9, max_payload);
+
+    let DispatchOutcome::Responses(resps) = dispatch_frame(&broker, &session, frame).await else {
+        panic!("expected error response frame");
+    };
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].header.opcode, Opcode::Error);
+    assert_eq!(resps[0].header.request_id, 9);
+    assert!(broker.journal.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn demand_on_empty_journal_pushes_on_subsequent_publish() {
+    let server = start_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let (mut consumer, _) = connect_and_handshake(server.local_addr(), "consumer").await;
+    let (mut producer, _) = connect_and_handshake(server.local_addr(), "producer").await;
+
+    // Consumer registers DEMAND while journal is empty.
+    let demand = DemandMessage {
+        max_records: 5,
+        max_bytes: 64 * 1024,
+        wait_ms: 0,
+        continuous: true,
+    };
+    let mut demand_buf = BytesMut::new();
+    demand.encode(&mut demand_buf);
+    consumer
+        .send(make_frame(Opcode::Demand, 7, 1, demand_buf.freeze()))
+        .await
+        .unwrap();
+
+    // Yield briefly so the server processes the DEMAND before the publish arrives.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+    // Producer publishes a record; consumer should receive DELIVER_BATCH automatically.
+    producer
+        .send(make_frame(
+            Opcode::Publish,
+            1,
+            2,
+            Bytes::from_static(b"pushed-record"),
+        ))
+        .await
+        .unwrap();
+    let pub_ack = producer.next().await.unwrap().unwrap();
+    assert_eq!(pub_ack.header.opcode, Opcode::PublishResult);
+
+    let deliver = tokio::time::timeout(std::time::Duration::from_secs(2), consumer.next())
+        .await
+        .expect("timed out waiting for pushed DELIVER_BATCH")
+        .unwrap()
+        .unwrap();
+    assert_eq!(deliver.header.opcode, Opcode::DeliverBatch);
+    assert_eq!(deliver.header.stream_id, 7);
+    let batch = RecordBatchV0::decode(&deliver.payload).unwrap();
+    assert_eq!(batch.records.len(), 1);
+    assert_eq!(batch.records[0].payload().as_ref(), b"pushed-record");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn delivery_splits_large_demand_into_encodable_batches() {
+    let server = start_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let (mut client, _) = connect_and_handshake(server.local_addr(), "split-client").await;
+
+    // Publish two 9 MiB records (each fits in a 16 MiB batch, together they exceed 16 MiB).
+    let nine_mib = Bytes::from(vec![0x42; 9 * 1024 * 1024]);
+    for req_id in 1u64..=2 {
+        client
+            .send(make_frame(Opcode::Publish, 1, req_id, nine_mib.clone()))
+            .await
+            .unwrap();
+        let ack = client.next().await.unwrap().unwrap();
+        assert_eq!(ack.header.opcode, Opcode::PublishResult);
+    }
+
+    // Demand 2 records and 32 MiB -> server splits into two valid 9 MiB DELIVER_BATCH frames.
+    let demand = DemandMessage {
+        max_records: 2,
+        max_bytes: 32 * 1024 * 1024,
+        wait_ms: 0,
+        continuous: false,
+    };
+    let mut buf = BytesMut::new();
+    demand.encode(&mut buf);
+    client
+        .send(make_frame(Opcode::Demand, 2, 10, buf.freeze()))
+        .await
+        .unwrap();
+
+    let mut total_records = 0;
+    for _ in 0..2 {
+        let deliver = client.next().await.unwrap().unwrap();
+        assert_eq!(deliver.header.opcode, Opcode::DeliverBatch);
+        let batch = RecordBatchV0::decode(&deliver.payload).unwrap();
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.records[0].payload().len(), 9 * 1024 * 1024);
+        total_records += batch.records.len();
+    }
+    assert_eq!(total_records, 2);
+
+    server.shutdown().await;
 }
