@@ -6,6 +6,7 @@ pub mod session;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use protocol_core::ServerHandshakeConfig;
 use strata_types::{Clock, SystemClock};
@@ -18,11 +19,13 @@ use crate::connection::run_connection;
 use crate::router::BrokerState;
 
 pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:7421";
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     pub handshake: ServerHandshakeConfig,
+    pub shutdown_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -32,6 +35,7 @@ impl Default for ServerConfig {
                 .parse()
                 .expect("DEFAULT_BIND_ADDR is a valid SocketAddr"),
             handshake: ServerHandshakeConfig::default(),
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
         }
     }
 }
@@ -76,6 +80,7 @@ pub async fn start_server_with_clock(
 ) -> std::io::Result<ServerHandle> {
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let shutdown_timeout = config.shutdown_timeout;
     let broker = Arc::new(BrokerState::new(config.handshake, clock));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -87,8 +92,8 @@ pub async fn start_server_with_clock(
 
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         info!("Shutdown signal received; stopping accept loop");
                         break;
                     }
@@ -100,7 +105,14 @@ pub async fn start_server_with_clock(
                             let broker_conn = Arc::clone(&broker_loop);
                             let conn_shutdown = shutdown_rx.clone();
                             connections.spawn(async move {
-                                run_connection(stream, peer_addr, broker_conn, conn_shutdown).await;
+                                run_connection(
+                                    stream,
+                                    peer_addr,
+                                    broker_conn,
+                                    conn_shutdown,
+                                    shutdown_timeout,
+                                )
+                                .await;
                             });
                         }
                         Err(err) => {
@@ -116,7 +128,7 @@ pub async fn start_server_with_clock(
             }
         }
 
-        // Wait for all active connection tasks to finish graceful teardown.
+        // Wait for all active connection tasks to finish bounded teardown.
         while let Some(join_res) = connections.join_next().await {
             if let Err(err) = join_res {
                 error!(error = %err, "Connection task panicked during shutdown");
