@@ -80,10 +80,13 @@ impl SessionState {
         &mut self,
         stream_id: u32,
         update: WindowUpdateMessage,
+        now: u64,
     ) -> Result<(), DemandError> {
-        self.stream_mut(stream_id)
-            .demand
-            .replenish(update.additional_records, update.additional_bytes)
+        self.stream_mut(stream_id).demand.replenish(
+            update.additional_records,
+            update.additional_bytes,
+            now,
+        )
     }
 
     /// Number of currently active logical streams in this session.
