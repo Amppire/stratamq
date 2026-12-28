@@ -4,3 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+protocol-core = { path = "../protocol-core" }
+strata-journal = { path = "../journal" }
+strata-record = { path = "../record" }
+strata-subscription = { path = "../subscription" }
+strata-types = { path = "../types" }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
