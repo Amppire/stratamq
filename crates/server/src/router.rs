@@ -2,19 +2,75 @@ use std::sync::Arc;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use protocol_core::{
-    DemandMessage, Frame, FrameFlags, FrameHeader, Opcode, PROTOCOL_VERSION_DRAFT0, ProtocolError,
-    ServerHandshakeConfig, WindowUpdateMessage,
+    DEFAULT_MAX_FRAME_BYTES, DemandMessage, Frame, FrameFlags, FrameHeader, Opcode,
+    PROTOCOL_VERSION_DRAFT0, ProtocolError, ServerHandshakeConfig, WindowUpdateMessage,
 };
 use strata_journal::{ExpectedRevision, Journal};
 use strata_record::batch::RecordBatchV0;
 use strata_record::compression::CompressionCodec;
+use strata_record::header::{HEADER_LEN, MAX_RECORD_COUNT, MAX_TOTAL_LEN};
 use strata_record::{ProposedRecord, Record};
 use strata_subscription::{Lease, RetryPolicy, WorkState, WorkStatus};
 use strata_types::{Clock, JournalId, LeaseId, RecordId};
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 use uuid::Uuid;
 
 use crate::session::SessionState;
+
+/// Fixed per-entry framing overhead inside an uncompressed `RecordBatchV0`
+/// (`length:u32 + timestamp_delta:u32 + flags:u8 + headers_count:u16 + payload_len:u32`).
+const BASE_RECORD_ENTRY_LEN: usize = 4 + 4 + 1 + 2 + 4;
+
+/// Maximum uncompressed `RecordBatchV0` size deliverable over the transport.
+fn max_delivery_batch_bytes() -> usize {
+    (MAX_TOTAL_LEN as usize).min(DEFAULT_MAX_FRAME_BYTES as usize)
+}
+
+/// Exact encoded byte length of a [`ProposedRecord`] once committed and serialized
+/// inside an uncompressed `RecordBatchV0`.
+fn proposed_encoded_entry_len(record: &ProposedRecord) -> usize {
+    let mut len = BASE_RECORD_ENTRY_LEN + record.payload().len();
+    if let Some(subject) = record.subject() {
+        // u16 subject_len + subject bytes + u64 committed revision
+        len = len
+            .saturating_add(2)
+            .saturating_add(subject.as_str().len())
+            .saturating_add(8);
+    }
+    if let Some(key) = record.key() {
+        len = len.saturating_add(4).saturating_add(key.len());
+    }
+    for (name, value) in record.headers() {
+        len = len
+            .saturating_add(2)
+            .saturating_add(name.len())
+            .saturating_add(4)
+            .saturating_add(value.len());
+    }
+    len
+}
+
+/// Exact encoded byte length of a committed [`Record`] inside an uncompressed `RecordBatchV0`.
+fn record_encoded_entry_len(record: &Record) -> usize {
+    let mut len = BASE_RECORD_ENTRY_LEN + record.payload().len();
+    if let Some(subject) = record.subject() {
+        len = len.saturating_add(2).saturating_add(subject.as_str().len());
+    }
+    if record.revision().is_some() {
+        len = len.saturating_add(8);
+    }
+    if let Some(key) = record.key() {
+        len = len.saturating_add(4).saturating_add(key.len());
+    }
+    for (name, value) in record.headers() {
+        len = len
+            .saturating_add(2)
+            .saturating_add(name.len())
+            .saturating_add(4)
+            .saturating_add(value.len());
+    }
+    len
+}
 
 /// Shared broker state accessed concurrently by all active TCP connection actors.
 pub struct BrokerState {
@@ -22,19 +78,33 @@ pub struct BrokerState {
     pub work: Mutex<WorkState>,
     pub clock: Arc<dyn Clock>,
     pub handshake_config: ServerHandshakeConfig,
-    pub record_notify: Notify,
+    journal_updates_tx: watch::Sender<u64>,
 }
 
 impl BrokerState {
     #[must_use]
     pub fn new(handshake_config: ServerHandshakeConfig, clock: Arc<dyn Clock>) -> Self {
+        let (journal_updates_tx, _) = watch::channel(0u64);
         Self {
             journal: RwLock::new(Journal::with_clock(Arc::clone(&clock))),
             work: Mutex::new(WorkState::new(RetryPolicy::default())),
             clock,
             handshake_config,
-            record_notify: Notify::new(),
+            journal_updates_tx,
         }
+    }
+
+    /// Subscribe to journal append notifications for pushing newly committed records
+    /// to streams with active demand windows.
+    #[must_use]
+    pub fn subscribe_journal_updates(&self) -> watch::Receiver<u64> {
+        self.journal_updates_tx.subscribe()
+    }
+
+    fn notify_journal_updated(&self) {
+        self.journal_updates_tx.send_modify(|v| {
+            *v = v.wrapping_add(1);
+        });
     }
 }
 
@@ -249,6 +319,21 @@ pub async fn dispatch_frame(
     }
 }
 
+/// Drain deliverable batches for all streams in `session` that have open demand credits.
+/// Called when new records are appended to the journal so waiting/continuous consumers
+/// receive newly published records without sending another `DEMAND` frame.
+pub async fn drain_active_streams(
+    broker: &BrokerState,
+    session: &Arc<Mutex<SessionState>>,
+) -> Vec<Frame> {
+    let stream_ids = session.lock().await.active_stream_ids();
+    let mut frames = Vec::new();
+    for stream_id in stream_ids {
+        frames.extend(drain_deliverable_batch(broker, session, stream_id, 0).await);
+    }
+    frames
+}
+
 async fn dispatch_control(broker: &BrokerState, frame: Frame) -> DispatchOutcome {
     let request_id = frame.header.request_id;
     match frame.header.opcode {
@@ -301,6 +386,18 @@ async fn handle_publish(
     payload: Bytes,
 ) -> Frame {
     let proposed = ProposedRecord::new(payload);
+    let max_batch_bytes = max_delivery_batch_bytes();
+    let encoded_size = HEADER_LEN.saturating_add(proposed_encoded_entry_len(&proposed));
+    if encoded_size > max_batch_bytes {
+        return build_error_frame(
+            stream_id,
+            request_id,
+            &format!(
+                "Record encoded delivery size {encoded_size} exceeds maximum batch size {max_batch_bytes}"
+            ),
+        );
+    }
+
     let (position, commit_ts, record_id) = {
         let mut journal = broker.journal.write().await;
         match journal.append(proposed, ExpectedRevision::Any) {
@@ -317,7 +414,7 @@ async fn handle_publish(
     };
 
     broker.work.lock().await.register(record_id);
-    broker.record_notify.notify_waiters();
+    broker.notify_journal_updated();
 
     let receipt = PublishResultPayload {
         commit_ts,
@@ -352,6 +449,19 @@ async fn handle_publish_batch(
         }
     };
 
+    let max_batch_records = broker.handshake_config.max_batch_records as usize;
+    if batch.records.len() > max_batch_records {
+        return build_error_frame(
+            stream_id,
+            request_id,
+            &format!(
+                "Batch record count {} exceeds configured max_batch_records {}",
+                batch.records.len(),
+                max_batch_records
+            ),
+        );
+    }
+
     if batch.records.is_empty() {
         let journal = broker.journal.read().await;
         let receipt = PublishResultPayload {
@@ -370,14 +480,32 @@ async fn handle_publish_batch(
         );
     }
 
-    let mut committed_ids = Vec::with_capacity(batch.records.len());
+    // Validate all records before committing any to ensure every committed record
+    // fits within an uncompressed RecordBatchV0 on delivery.
+    let max_batch_bytes = max_delivery_batch_bytes();
+    let mut proposed_records = Vec::with_capacity(batch.records.len());
+    for rec in &batch.records {
+        let proposed = record_to_proposed(rec);
+        let encoded_size = HEADER_LEN.saturating_add(proposed_encoded_entry_len(&proposed));
+        if encoded_size > max_batch_bytes {
+            return build_error_frame(
+                stream_id,
+                request_id,
+                &format!(
+                    "Record encoded delivery size {encoded_size} exceeds maximum batch size {max_batch_bytes}"
+                ),
+            );
+        }
+        proposed_records.push(proposed);
+    }
+
+    let mut committed_ids = Vec::with_capacity(proposed_records.len());
     let (first_position, commit_ts, record_count) = {
         let mut journal = broker.journal.write().await;
         let mut first_pos = None;
         let mut last_ts = 0u64;
 
-        for rec in &batch.records {
-            let proposed = record_to_proposed(rec);
+        for proposed in proposed_records {
             match journal.append(proposed, ExpectedRevision::Any) {
                 Ok(res) => {
                     if first_pos.is_none() {
@@ -404,7 +532,7 @@ async fn handle_publish_batch(
             work.register(id);
         }
     }
-    broker.record_notify.notify_waiters();
+    broker.notify_journal_updated();
 
     let receipt = PublishResultPayload {
         commit_ts,
@@ -485,82 +613,108 @@ async fn drain_deliverable_batch(
     stream_id: u32,
     request_id: u64,
 ) -> Vec<Frame> {
-    let now = broker.clock.now_millis();
+    let mut frames = Vec::new();
+    let max_encoded_bytes = max_delivery_batch_bytes();
+    let batch_record_cap = MAX_RECORD_COUNT.min(broker.handshake_config.max_batch_records);
 
-    let (start_pos, max_records, max_bytes) = {
-        let sess = session.lock().await;
-        let Some(stream) = sess.stream(stream_id) else {
-            return Vec::new();
-        };
-        if !stream.demand.can_deliver(now) {
-            return Vec::new();
-        }
-        (
-            stream.next_position,
-            stream.demand.remaining_records() as usize,
-            stream.demand.remaining_bytes() as usize,
-        )
-    };
+    loop {
+        let now = broker.clock.now_millis();
 
-    let (records, total_bytes) = {
-        let journal = broker.journal.read().await;
-        let candidates = journal.records_by_range(start_pos, max_records);
-        let mut selected = Vec::new();
-        let mut used_bytes = 0usize;
-        for rec in candidates {
-            let rec_bytes = rec.payload().len();
-            if used_bytes.saturating_add(rec_bytes) > max_bytes {
+        let (start_pos, max_records, max_bytes) = {
+            let sess = session.lock().await;
+            let Some(stream) = sess.stream(stream_id) else {
+                break;
+            };
+            if !stream.demand.can_deliver(now) {
                 break;
             }
-            used_bytes = used_bytes.saturating_add(rec_bytes);
-            selected.push(rec.clone());
-        }
-        (selected, used_bytes)
-    };
+            (
+                stream.next_position,
+                stream.demand.remaining_records().min(batch_record_cap) as usize,
+                stream.demand.remaining_bytes() as usize,
+            )
+        };
 
-    if records.is_empty() {
-        return Vec::new();
+        let (records, total_bytes) = {
+            let journal = broker.journal.read().await;
+            let candidates = journal.records_by_range(start_pos, max_records);
+            let mut selected = Vec::new();
+            let mut used_payload_bytes = 0usize;
+            let mut used_encoded_bytes = HEADER_LEN;
+            let first_ts = candidates.first().map(Record::timestamp).unwrap_or(0);
+
+            for rec in candidates {
+                let rec_payload_bytes = rec.payload().len();
+                let rec_encoded_bytes = record_encoded_entry_len(rec);
+                let delta_ok = rec
+                    .timestamp()
+                    .checked_sub(first_ts)
+                    .is_some_and(|d| u32::try_from(d).is_ok());
+
+                if !delta_ok
+                    || used_payload_bytes.saturating_add(rec_payload_bytes) > max_bytes
+                    || used_encoded_bytes.saturating_add(rec_encoded_bytes) > max_encoded_bytes
+                {
+                    break;
+                }
+                used_payload_bytes = used_payload_bytes.saturating_add(rec_payload_bytes);
+                used_encoded_bytes = used_encoded_bytes.saturating_add(rec_encoded_bytes);
+                selected.push(rec.clone());
+            }
+            (selected, used_payload_bytes)
+        };
+
+        if records.is_empty() {
+            break;
+        }
+
+        let first_ts = records[0].timestamp();
+        let batch = RecordBatchV0 {
+            producer_id: 0,
+            producer_epoch: 0,
+            first_sequence: start_pos,
+            first_timestamp: first_ts,
+            is_transactional: false,
+            records: records.clone(),
+        };
+
+        let encoded = match batch.encode(CompressionCodec::None) {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(err) => {
+                frames.push(build_error_frame(
+                    stream_id,
+                    request_id,
+                    &format!("Failed to encode delivery batch: {err}"),
+                ));
+                break;
+            }
+        };
+
+        {
+            let mut sess = session.lock().await;
+            let stream = sess.stream_mut(stream_id);
+            if stream.next_position != start_pos {
+                break;
+            }
+            let delivered_count = records.len() as u32;
+            let delivered_bytes = total_bytes as u32;
+            if let Err(err) = stream.demand.deduct(delivered_count, delivered_bytes) {
+                frames.push(build_error_frame(stream_id, request_id, &err.to_string()));
+                break;
+            }
+            stream.next_position = stream.next_position.saturating_add(records.len() as u64);
+        }
+
+        frames.push(build_response_frame(
+            Opcode::DeliverBatch,
+            FrameFlags::empty(),
+            stream_id,
+            request_id,
+            encoded,
+        ));
     }
 
-    let first_ts = records[0].timestamp();
-    let batch = RecordBatchV0 {
-        producer_id: 0,
-        producer_epoch: 0,
-        first_sequence: start_pos,
-        first_timestamp: first_ts,
-        is_transactional: false,
-        records: records.clone(),
-    };
-
-    let encoded = match batch.encode(CompressionCodec::None) {
-        Ok(bytes) => Bytes::from(bytes),
-        Err(err) => {
-            return vec![build_error_frame(
-                stream_id,
-                request_id,
-                &format!("Failed to encode delivery batch: {err}"),
-            )];
-        }
-    };
-
-    {
-        let mut sess = session.lock().await;
-        let stream = sess.stream_mut(stream_id);
-        let delivered_count = records.len() as u32;
-        let delivered_bytes = total_bytes as u32;
-        if let Err(err) = stream.demand.deduct(delivered_count, delivered_bytes) {
-            return vec![build_error_frame(stream_id, request_id, &err.to_string())];
-        }
-        stream.next_position = stream.next_position.saturating_add(records.len() as u64);
-    }
-
-    vec![build_response_frame(
-        Opcode::DeliverBatch,
-        FrameFlags::empty(),
-        stream_id,
-        request_id,
-        encoded,
-    )]
+    frames
 }
 
 async fn handle_ack_batch(
