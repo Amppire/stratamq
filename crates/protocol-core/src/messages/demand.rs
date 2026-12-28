@@ -33,7 +33,15 @@ impl DemandMessage {
         let max_records = src.get_u32();
         let max_bytes = src.get_u32();
         let wait_ms = src.get_u32();
-        let continuous = src.get_u8() != 0;
+        let continuous = match src.get_u8() {
+            0 => false,
+            1 => true,
+            val => {
+                return Err(ProtocolError::MalformedPayload(format!(
+                    "continuous must be 0 or 1, got {val}"
+                )));
+            }
+        };
         let mut reserved = [0u8; 3];
         src.copy_to_slice(&mut reserved);
 

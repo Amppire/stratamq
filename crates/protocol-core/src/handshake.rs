@@ -1,9 +1,10 @@
 use crate::{
-    DemandLimits, Frame, Opcode,
+    CodecLimits, DemandLimits, Frame, FrameFlags, FrameHeader, Opcode, PROTOCOL_VERSION_DRAFT0,
     capabilities::Capabilities,
     error::ProtocolError,
     messages::{HelloMessage, WelcomeMessage},
 };
+use bytes::{Bytes, BytesMut};
 use strata_types::SessionId;
 
 pub const PROTOCOL_VERSION: u8 = 0;
@@ -31,6 +32,18 @@ impl Default for ServerHandshakeConfig {
     }
 }
 
+impl ServerHandshakeConfig {
+    /// Derive `CodecLimits` from this handshake configuration so the decoder's
+    /// receive cap stays consistent with the `max_frame_bytes` advertised in `WELCOME`.
+    #[must_use]
+    pub fn codec_limits(&self) -> CodecLimits {
+        CodecLimits {
+            max_recv_frame_bytes: self.max_frame_bytes,
+            max_send_frame_bytes: self.max_frame_bytes,
+        }
+    }
+}
+
 /// Strictly validate that the initial handshake frame is `HELLO` and decode its payload.
 pub fn decode_hello_frame(frame: &Frame) -> Result<HelloMessage, ProtocolError> {
     if frame.header.opcode != Opcode::Hello {
@@ -40,6 +53,58 @@ pub fn decode_hello_frame(frame: &Frame) -> Result<HelloMessage, ProtocolError> 
     }
     let mut payload = frame.payload.clone();
     HelloMessage::decode(&mut payload)
+}
+
+/// Construct a `GOAWAY` (`0x7FFF`) frame carrying a UTF-8 diagnostic reason.
+#[must_use]
+pub fn build_goaway_frame(stream_id: u32, request_id: u64, reason: &str) -> Frame {
+    let payload = Bytes::copy_from_slice(reason.as_bytes());
+    Frame {
+        header: FrameHeader {
+            version: PROTOCOL_VERSION_DRAFT0,
+            flags: FrameFlags::ERROR | FrameFlags::FIN,
+            opcode: Opcode::Goaway,
+            stream_id,
+            request_id,
+            payload_len: payload.len() as u32,
+        },
+        payload,
+    }
+}
+
+/// Process an initial `HELLO` frame and return either the encoded `WELCOME` response frame
+/// or the protocol error paired with the outbound `GOAWAY` frame to send before closing.
+pub fn handle_hello_frame(
+    frame: &Frame,
+    config: &ServerHandshakeConfig,
+) -> Result<Frame, (ProtocolError, Frame)> {
+    let result = decode_hello_frame(frame).and_then(|hello| negotiate(&hello, config));
+    match result {
+        Ok(welcome) => {
+            let mut payload = BytesMut::with_capacity(WelcomeMessage::ENCODED_LEN);
+            welcome.encode(&mut payload);
+            let payload = payload.freeze();
+            Ok(Frame {
+                header: FrameHeader {
+                    version: config.version,
+                    flags: FrameFlags::empty(),
+                    opcode: Opcode::Welcome,
+                    stream_id: frame.header.stream_id,
+                    request_id: frame.header.request_id,
+                    payload_len: payload.len() as u32,
+                },
+                payload,
+            })
+        }
+        Err(err) => {
+            let goaway = build_goaway_frame(
+                frame.header.stream_id,
+                frame.header.request_id,
+                &err.to_string(),
+            );
+            Err((err, goaway))
+        }
+    }
 }
 
 pub fn negotiate(

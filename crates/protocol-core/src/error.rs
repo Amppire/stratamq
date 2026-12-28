@@ -34,6 +34,8 @@ pub enum DemandError {
     },
     #[error("Demand window has expired at deadline {deadline}")]
     WindowExpired { deadline: u64 },
+    #[error("Demand window has not been opened by a DEMAND frame")]
+    WindowNotOpen,
 }
 
 impl From<std::io::Error> for ProtocolError {

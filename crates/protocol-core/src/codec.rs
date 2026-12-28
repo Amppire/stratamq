@@ -80,6 +80,16 @@ impl Decoder for FrameCodec {
 
         Ok(Some(Frame { header, payload }))
     }
+
+    fn decode_eof(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.decode(buf)? {
+            Some(frame) => Ok(Some(frame)),
+            None if buf.is_empty() => Ok(None),
+            None => Err(ProtocolError::MalformedPayload(
+                "Truncated frame at EOF".into(),
+            )),
+        }
+    }
 }
 
 impl Encoder<Frame> for FrameCodec {

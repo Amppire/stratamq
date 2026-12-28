@@ -4,7 +4,7 @@ mod tests {
         Capabilities, CodecLimits, DemandError, DemandLimits, DemandMessage, DemandTracker,
         FRAME_HEADER_LEN, Frame, FrameCodec, FrameFlags, FrameHeader, HelloMessage,
         MAX_CLIENT_ID_LEN, Opcode, PROTOCOL_VERSION_DRAFT0, ProtocolError, ServerHandshakeConfig,
-        WelcomeMessage, WindowUpdateMessage, decode_hello_frame, negotiate,
+        WelcomeMessage, WindowUpdateMessage, decode_hello_frame, handle_hello_frame, negotiate,
     };
     use bytes::{BufMut, Bytes, BytesMut};
     use strata_types::SessionId;
@@ -320,6 +320,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codec_decode_eof_handles_empty_complete_and_truncated() {
+        let mut codec = FrameCodec::new(CodecLimits::default());
+
+        // Empty EOF returns Ok(None)
+        let mut empty = BytesMut::new();
+        assert_eq!(codec.decode_eof(&mut empty).unwrap(), None);
+
+        // Complete frame at EOF decodes normally, followed by Ok(None)
+        let frame = make_frame(Opcode::Ping, 1, 7, b"pong");
+        let mut wire = BytesMut::new();
+        codec.encode(frame.clone(), &mut wire).unwrap();
+        assert_eq!(codec.decode_eof(&mut wire).unwrap(), Some(frame));
+        assert_eq!(codec.decode_eof(&mut wire).unwrap(), None);
+
+        // 1-byte truncated header at EOF returns structured MalformedPayload (not Io)
+        let mut one_byte = BytesMut::from(&[0x00u8][..]);
+        assert!(matches!(
+            codec.decode_eof(&mut one_byte).unwrap_err(),
+            ProtocolError::MalformedPayload(_)
+        ));
+
+        // Valid header with missing payload byte at EOF returns structured MalformedPayload
+        let mut partial_payload = BytesMut::new();
+        let frame = make_frame(Opcode::Publish, 2, 9, b"abcd");
+        codec.encode(frame, &mut partial_payload).unwrap();
+        partial_payload.truncate(partial_payload.len() - 1);
+        assert!(matches!(
+            codec.decode_eof(&mut partial_payload).unwrap_err(),
+            ProtocolError::MalformedPayload(_)
+        ));
+    }
+
     // -------------------------------------------------------------------------
     // Message tests (Hello, Welcome, Demand, WindowUpdate)
     // -------------------------------------------------------------------------
@@ -474,6 +507,16 @@ mod tests {
             ProtocolError::MalformedPayload(_)
         ));
 
+        // Non-canonical continuous byte (e.g. 2) rejected
+        let mut bad_continuous = BytesMut::new();
+        demand.encode(&mut bad_continuous);
+        bad_continuous[12] = 2;
+        let mut bytes = bad_continuous.freeze();
+        assert!(matches!(
+            DemandMessage::decode(&mut bytes).unwrap_err(),
+            ProtocolError::MalformedPayload(_)
+        ));
+
         // WindowUpdate round-trip
         let update = WindowUpdateMessage {
             additional_records: 128,
@@ -517,7 +560,7 @@ mod tests {
         assert!(!tracker.can_deliver(1600));
 
         // Replenish records -> delivery resumes
-        tracker.replenish(5, 0);
+        tracker.replenish(5, 0).expect("replenish should succeed");
         assert!(tracker.can_deliver(1600));
     }
 
@@ -539,14 +582,37 @@ mod tests {
     }
 
     #[test]
+    fn replenish_before_grant_is_rejected() {
+        let mut tracker = DemandTracker::new(DemandLimits::default());
+        assert!(!tracker.is_window_open());
+        assert!(!tracker.can_deliver(1000));
+        assert_eq!(
+            tracker.replenish(10, 1024).unwrap_err(),
+            DemandError::WindowNotOpen
+        );
+        assert!(!tracker.can_deliver(1000));
+    }
+
+    #[test]
     fn saturating_replenishment_respects_limits() {
         let limits = DemandLimits {
             max_demand_records: 1000,
             max_demand_bytes: 50_000,
         };
         let mut tracker = DemandTracker::new(limits);
+        tracker.grant(
+            DemandMessage {
+                max_records: 1,
+                max_bytes: 1,
+                wait_ms: 0,
+                continuous: true,
+            },
+            1000,
+        );
         // Malicious client tries integer overflow (u32::MAX)
-        tracker.replenish(u32::MAX, u32::MAX);
+        tracker
+            .replenish(u32::MAX, u32::MAX)
+            .expect("replenish on open window should succeed");
 
         assert_eq!(tracker.remaining_records(), 1000);
         assert_eq!(tracker.remaining_bytes(), 50_000);
@@ -593,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_version_rejected() {
+    fn invalid_version_rejected_with_goaway_frame() {
         let config = ServerHandshakeConfig::default();
         let hello = HelloMessage {
             version: 0x05, // Different from Draft 0
@@ -609,6 +675,53 @@ mod tests {
                 expected: 0,
                 actual: 5
             }
+        );
+
+        let mut payload = BytesMut::new();
+        hello.encode(&mut payload).unwrap();
+        let hello_frame = make_frame(Opcode::Hello, 0, 42, &payload);
+
+        let (err, goaway) = handle_hello_frame(&hello_frame, &config).unwrap_err();
+        assert_eq!(
+            err,
+            ProtocolError::InvalidVersion {
+                expected: 0,
+                actual: 5
+            }
+        );
+        assert_eq!(goaway.header.opcode, Opcode::Goaway);
+        assert_eq!(u16::from(goaway.header.opcode), 0x7FFF);
+        assert_eq!(goaway.header.stream_id, 0);
+        assert_eq!(goaway.header.request_id, 42);
+        assert_eq!(goaway.header.flags, FrameFlags::ERROR | FrameFlags::FIN);
+        assert_eq!(goaway.header.payload_len as usize, goaway.payload.len());
+
+        // Valid HELLO frame produces a WELCOME frame and codec_limits stays aligned
+        let custom_config = ServerHandshakeConfig {
+            max_frame_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_config.codec_limits().max_recv_frame_bytes,
+            custom_config.max_frame_bytes
+        );
+        let valid_hello = HelloMessage {
+            version: 0,
+            compression: 0,
+            client_id: "ok-client".into(),
+            capabilities: Capabilities::BATCH_PUBLISH,
+        };
+        let mut valid_payload = BytesMut::new();
+        valid_hello.encode(&mut valid_payload).unwrap();
+        let valid_frame = make_frame(Opcode::Hello, 0, 7, &valid_payload);
+        let welcome_frame = handle_hello_frame(&valid_frame, &custom_config).unwrap();
+        assert_eq!(welcome_frame.header.opcode, Opcode::Welcome);
+        assert_eq!(welcome_frame.header.request_id, 7);
+        let mut welcome_bytes = welcome_frame.payload.clone();
+        let decoded_welcome = WelcomeMessage::decode(&mut welcome_bytes).unwrap();
+        assert_eq!(
+            decoded_welcome.max_frame_bytes,
+            custom_config.max_frame_bytes
         );
     }
 }

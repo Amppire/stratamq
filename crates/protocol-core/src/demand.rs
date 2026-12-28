@@ -20,6 +20,7 @@ pub struct DemandTracker {
     remaining_records: u32,
     remaining_bytes: u32,
     continuous: bool,
+    window_open: bool,
     wait_deadline: Option<u64>,
     limits: DemandLimits,
 }
@@ -31,6 +32,7 @@ impl DemandTracker {
             remaining_records: 0,
             remaining_bytes: 0,
             continuous: false,
+            window_open: false,
             wait_deadline: None,
             limits,
         }
@@ -42,6 +44,7 @@ impl DemandTracker {
         self.remaining_records = demand.max_records.min(self.limits.max_demand_records);
         self.remaining_bytes = demand.max_bytes.min(self.limits.max_demand_bytes);
         self.continuous = demand.continuous;
+        self.window_open = true;
 
         self.wait_deadline = if demand.wait_ms > 0 {
             Some(now.saturating_add(demand.wait_ms as u64))
@@ -50,8 +53,13 @@ impl DemandTracker {
         };
     }
 
-    /// Replenish credits with WINDOW_UPDATE (saturating up to server limits)
-    pub fn replenish(&mut self, records: u32, bytes: u32) {
+    /// Replenish credits with WINDOW_UPDATE (saturating up to server limits).
+    /// Returns `DemandError::WindowNotOpen` if no `DEMAND` window has been opened yet.
+    pub fn replenish(&mut self, records: u32, bytes: u32) -> Result<(), DemandError> {
+        if !self.window_open {
+            return Err(DemandError::WindowNotOpen);
+        }
+
         self.remaining_records = self
             .remaining_records
             .saturating_add(records)
@@ -61,12 +69,14 @@ impl DemandTracker {
             .remaining_bytes
             .saturating_add(bytes)
             .min(self.limits.max_demand_bytes);
+
+        Ok(())
     }
 
     /// Check if at least 1 record and 1 byte can be delivered
     #[must_use]
     pub fn can_deliver(&self, now: u64) -> bool {
-        if self.remaining_records == 0 || self.remaining_bytes == 0 {
+        if !self.window_open || self.remaining_records == 0 || self.remaining_bytes == 0 {
             return false;
         }
         if let Some(deadline) = self.wait_deadline
@@ -106,5 +116,10 @@ impl DemandTracker {
     #[must_use]
     pub fn is_continuous(&self) -> bool {
         self.continuous
+    }
+
+    #[must_use]
+    pub fn is_window_open(&self) -> bool {
+        self.window_open
     }
 }
