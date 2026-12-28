@@ -1,5 +1,6 @@
 use crate::{
-    CodecLimits, DemandLimits, Frame, FrameFlags, FrameHeader, Opcode, PROTOCOL_VERSION_DRAFT0,
+    CodecLimits, DEFAULT_MAX_FRAME_BYTES, DemandLimits, Frame, FrameFlags, FrameHeader, Opcode,
+    PROTOCOL_VERSION_DRAFT0,
     capabilities::Capabilities,
     error::ProtocolError,
     messages::{HelloMessage, WelcomeMessage},
@@ -34,14 +35,26 @@ impl Default for ServerHandshakeConfig {
 
 impl ServerHandshakeConfig {
     /// Derive `CodecLimits` from this handshake configuration so the decoder's
-    /// receive cap stays consistent with the `max_frame_bytes` advertised in `WELCOME`.
+    /// receive cap stays consistent with the `max_frame_bytes` advertised in `WELCOME`,
+    /// while keeping the outbound startup send budget independent of the inbound cap.
     #[must_use]
     pub fn codec_limits(&self) -> CodecLimits {
         CodecLimits {
             max_recv_frame_bytes: self.max_frame_bytes,
-            max_send_frame_bytes: self.max_frame_bytes,
+            max_send_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
         }
     }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Strictly validate that the initial handshake frame is `HELLO` and decode its payload.
@@ -97,10 +110,14 @@ pub fn handle_hello_frame(
             })
         }
         Err(err) => {
+            let max_payload = (config.max_frame_bytes as usize)
+                .min(config.codec_limits().max_send_frame_bytes as usize);
+            let reason = err.to_string();
+            let bounded_reason = truncate_utf8(&reason, max_payload);
             let goaway = build_goaway_frame(
                 frame.header.stream_id,
                 frame.header.request_id,
-                &err.to_string(),
+                bounded_reason,
             );
             Err((err, goaway))
         }

@@ -1,10 +1,11 @@
 #[cfg(test)]
 mod tests {
     use crate::{
-        Capabilities, CodecLimits, DemandError, DemandLimits, DemandMessage, DemandTracker,
-        FRAME_HEADER_LEN, Frame, FrameCodec, FrameFlags, FrameHeader, HelloMessage,
-        MAX_CLIENT_ID_LEN, Opcode, PROTOCOL_VERSION_DRAFT0, ProtocolError, ServerHandshakeConfig,
-        WelcomeMessage, WindowUpdateMessage, decode_hello_frame, handle_hello_frame, negotiate,
+        Capabilities, CodecLimits, DEFAULT_MAX_FRAME_BYTES, DemandError, DemandLimits,
+        DemandMessage, DemandTracker, FRAME_HEADER_LEN, Frame, FrameCodec, FrameFlags, FrameHeader,
+        HelloMessage, MAX_CLIENT_ID_LEN, Opcode, PROTOCOL_VERSION_DRAFT0, ProtocolError,
+        ServerHandshakeConfig, WelcomeMessage, WindowUpdateMessage, decode_hello_frame,
+        handle_hello_frame, negotiate,
     };
     use bytes::{BufMut, Bytes, BytesMut};
     use strata_types::SessionId;
@@ -723,5 +724,62 @@ mod tests {
             decoded_welcome.max_frame_bytes,
             custom_config.max_frame_bytes
         );
+    }
+
+    #[test]
+    fn handshake_goaway_bounded_and_welcome_encodable_with_small_inbound_cap() {
+        // Invalid UTF-8 HELLO under a 64-byte cap produces a bounded UTF-8 GOAWAY that encodes cleanly
+        let small_config = ServerHandshakeConfig {
+            max_frame_bytes: 64,
+            ..Default::default()
+        };
+        let mut invalid_hello = BytesMut::new();
+        invalid_hello.put_u8(0);
+        invalid_hello.put_u8(0);
+        invalid_hello.put_u16(1);
+        invalid_hello.put_u8(0xFF); // invalid UTF-8
+        invalid_hello.put_u64(0);
+        let hello_frame = make_frame(Opcode::Hello, 0, 11, &invalid_hello);
+
+        let (err, goaway) = handle_hello_frame(&hello_frame, &small_config).unwrap_err();
+        assert!(matches!(err, ProtocolError::MalformedPayload(_)));
+        assert!(goaway.payload.len() <= 64);
+        assert_eq!(goaway.header.payload_len as usize, goaway.payload.len());
+        assert!(std::str::from_utf8(&goaway.payload).is_ok());
+
+        let mut strict_codec = FrameCodec::new(CodecLimits {
+            max_recv_frame_bytes: 64,
+            max_send_frame_bytes: 64,
+        });
+        let mut wire = BytesMut::new();
+        strict_codec.encode(goaway, &mut wire).unwrap();
+
+        // Inbound cap < 48 bytes (WelcomeMessage::ENCODED_LEN) still allows encoding WELCOME
+        let tiny_recv_config = ServerHandshakeConfig {
+            max_frame_bytes: 32,
+            ..Default::default()
+        };
+        let limits = tiny_recv_config.codec_limits();
+        assert_eq!(limits.max_recv_frame_bytes, 32);
+        assert_eq!(limits.max_send_frame_bytes, DEFAULT_MAX_FRAME_BYTES);
+
+        let short_hello = HelloMessage {
+            version: 0,
+            compression: 0,
+            client_id: "c1".into(),
+            capabilities: Capabilities::BATCH_PUBLISH,
+        };
+        let mut payload = BytesMut::new();
+        short_hello.encode(&mut payload).unwrap();
+        assert!(payload.len() <= 32);
+
+        let welcome_frame = handle_hello_frame(
+            &make_frame(Opcode::Hello, 0, 12, &payload),
+            &tiny_recv_config,
+        )
+        .unwrap();
+        let mut codec = FrameCodec::new(limits);
+        let mut dst = BytesMut::new();
+        codec.encode(welcome_frame, &mut dst).unwrap();
     }
 }
