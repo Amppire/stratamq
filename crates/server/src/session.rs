@@ -92,6 +92,12 @@ impl SessionState {
         self.streams.len()
     }
 
+    /// Snapshot the IDs of all active logical streams in this session.
+    #[must_use]
+    pub fn active_stream_ids(&self) -> Vec<u32> {
+        self.streams.keys().copied().collect()
+    }
+
     /// Remove a logical stream and release its resources.
     pub fn remove_stream(&mut self, stream_id: u32) -> Option<StreamState> {
         self.streams.remove(&stream_id)
