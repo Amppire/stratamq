@@ -144,6 +144,25 @@ Three durability candidates evaluated in P0:
 - **Candidate B (Hybrid WAL + Object)**: Low-latency WAL/cache layer + background immutable segments to S3/object store (Default hypothesis).
 - **Candidate C (Object-Primary)**: Durably commit to object storage before ACK.
 
+### 7.1. Normative Retention Safety Invariants & Phase Boundary (#33)
+
+Retention is governed by the following seven safety invariants across all storage candidates and phases:
+
+1. **Journal-Owned Retention**: Retention is a Journal policy (age, size, or policy-driven) independent of individual consumer ACKs.
+2. **No Accidental Infinite Pinning**: A subscription does not automatically pin journal records forever unless its durability policy explicitly declares pinning with bounded limits/expiry.
+3. **Durability & Policy Preservation**: Physical segment deletion MUST NEVER violate the Journal's declared durability or retention policy.
+4. **Deterministic Expiry Errors**: When a stream cursor or replay start position has aged out past `earliest_available_position`, the broker MUST return a deterministic `POSITION_EXPIRED (0x0032)` error rather than silently repositioning.
+5. **No Dangling Work/State References**: Work, retry, dead-letter, and keyed state MUST NOT reference payloads that retention has physically removed unless an explicit archive/external resolution path is defined by the journal's storage class.
+6. **Tier-Movement Stability**: Moving segments between local storage and object storage preserves `RecordId` identity and logical positions verbatim.
+7. **Operator Visibility**: Operators MUST be able to inspect `earliest_available_position`, active retention blockers, and expired subscription state via diagnostics/CLI.
+
+| Phase | Retention Scope |
+|---|---|
+| **P0** | Freeze invariants, specify required segment/manifest metadata (`earliest_available_position`, min/max IDs and timestamps, blocker tracking), and verify the winning Storage Tournament design can enforce them. |
+| **P1** | Implement basic age/size retention, `POSITION_EXPIRED` boundary errors, and single-node segment reclamation (`#43`). |
+| **P3** | Implement replay-branch pinning, bounded pin expiry, and isolated replay lifecycle. |
+| **P4** | Implement object-tier archival, cache/prefetch, and storage-class-specific retention behavior. |
+
 ---
 
 ## 8. Sharding and Placement Architecture
@@ -159,6 +178,14 @@ Three durability candidates evaluated in P0:
 - **Lease Fencing**: Each redelivery increments `generation`; stale generation ACKs are rejected deterministically.
 - **Timing Engine**: Hierarchical timer wheel for near-term retries and persistent index for long-duration delays.
 - **Idempotency**: Transport deduplication via `(producer_id, epoch, sequence)` plus business deduplication via application `idempotency_key`.
+
+### 9.1. Durable Subscription State & Recovery Semantics (#35)
+Crash-visible durability and recovery semantics for publish receipts, atomic subject-revision OCC commits, stream cursor checkpoints, work ACK/NACK transitions, monotonic lease deadline reconstruction, keyed state recovery, and deferred Phase P3 atomic operations are frozen in the normative matrix in [P0 Spec §11.1](p0-spec.md#111-normative-durable-subscription-state--crash-recovery-matrix-35).
+
+- **P0**: Freeze semantics and validate prototype crash invariants in Issue #16.
+- **P1**: Implement durable WAL/subject-head recovery (`#37`, `#38`) and durable stream cursor checkpoints (`#41`).
+- **P2**: Implement persistent work/retry/DLQ/keyed subscription state (`#53`), state snapshots (`#47`), and restart-safe timer engine (`#52`).
+- **P3**: Implement broker-local atomic consume/publish/ACK operations within a single storage ownership domain.
 
 ---
 
