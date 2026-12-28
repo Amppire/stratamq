@@ -14,3 +14,6 @@ Messaging workloads have divergent storage demands: interactive work queues requ
 ## Evidence Required & Decision Threshold
 - Run benchmarks `STORE-W1` (interactive work latency), `STORE-S1` (streaming throughput), and `STORE-R1` (cold replay).
 - **Threshold**: Hybrid WAL + Object wins as default if it provides within $2\times$ the commit latency of Local-First while enabling elastic storage and fast node recovery.
+
+## Retention Safety & Reclamation Requirement (#33)
+- Every candidate MUST record per-segment bounds (`first_position`, `last_position`, `first_record_id`, `last_record_id`, `min_timestamp`, `max_timestamp`, `byte_size`) and manifest retention floor metadata (`earliest_available_position`, active retention blockers) sufficient to enforce the seven retention safety invariants in [Implementation Plan §7.1](../architecture/implementation-plan.md#71-normative-retention-safety-invariants--phase-boundary-33) without redesigning segment layouts in Phase P1.
