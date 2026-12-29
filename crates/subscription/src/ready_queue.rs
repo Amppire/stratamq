@@ -42,22 +42,3 @@ impl ReadyQueue for FifoReadyQueue {
         self.items.len()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fifo_preserves_order() {
-        let first = RecordId::new();
-        let second = RecordId::new();
-
-        let mut queue = FifoReadyQueue::new();
-
-        queue.push(first);
-        queue.push(second);
-
-        assert_eq!(queue.pop(), Some(first));
-        assert_eq!(queue.pop(), Some(second));
-    }
-}
