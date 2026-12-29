@@ -1,5 +1,9 @@
-use crate::{FifoReadyQueue, ReadyQueue, RetryDelay, RetryPolicy, WorkState, WorkStatus};
-use strata_types::{ConsumerId, RecordId};
+use crate::{
+    FifoReadyQueue, ReadyQueue, RetryDelay, RetryPolicy, StreamState, WorkState, WorkStatus,
+};
+use strata_journal::{ExpectedRevision, Journal};
+use strata_record::{ProposedRecord, Record};
+use strata_types::{ConsumerId, JournalId, RecordId};
 
 fn policy() -> RetryPolicy {
     RetryPolicy {
@@ -129,4 +133,41 @@ fn registered_record_can_be_acquired() {
     let leases = work.acquire(consumer, 1000, 5000, 1);
     assert_eq!(leases.len(), 1);
     assert_eq!(leases[0].record_id, record_id);
+}
+
+#[test]
+fn delivery_and_replay_return_the_receipt_id() {
+    let mut journal = Journal::new();
+    let mut receipts = Vec::new();
+    for payload in ["first", "second", "third"] {
+        let receipt = journal
+            .append(ProposedRecord::new(payload), ExpectedRevision::Any)
+            .unwrap();
+        receipts.push(receipt.id);
+    }
+
+    let mut stream = StreamState::new();
+    let mut delivered: Vec<_> = stream.fetch(&journal, 2).iter().map(Record::id).collect();
+    delivered.extend(stream.fetch(&journal, 2).iter().map(Record::id));
+    assert_eq!(delivered, receipts);
+    assert!(stream.fetch(&journal, 2).is_empty());
+    assert_eq!(stream.next_position(), 3);
+
+    stream.seek(0);
+    let replayed: Vec<_> = stream.fetch(&journal, 3).iter().map(Record::id).collect();
+    assert_eq!(replayed, receipts);
+}
+
+#[test]
+fn stream_advances_past_position_gaps() {
+    let journal_id = JournalId::new();
+    let records = [
+        ProposedRecord::new("first").commit(journal_id, 0, 1, None),
+        ProposedRecord::new("second").commit(journal_id, 4, 2, None),
+    ];
+
+    let mut stream = StreamState::new();
+    stream.advance_past(&records);
+
+    assert_eq!(stream.next_position(), 5);
 }

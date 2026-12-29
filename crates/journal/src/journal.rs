@@ -4,11 +4,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use strata_record::{ProposedRecord, Record, Subject};
-use strata_types::JournalId;
+use strata_types::{JournalId, RecordId};
 
 pub struct Journal {
     id: JournalId,
+    /// Ordered by position, which can have gaps.
     records: Vec<Record>,
+    next_position: u64,
     revisions: HashMap<Subject, u64>,
 }
 
@@ -18,6 +20,7 @@ impl Journal {
         Self {
             id: JournalId::new(),
             records: Vec::new(),
+            next_position: 0,
             revisions: HashMap::new(),
         }
     }
@@ -28,8 +31,17 @@ impl Journal {
     }
 
     #[must_use]
-    pub fn get(&self, position: usize) -> Option<&Record> {
-        self.records.get(position)
+    pub fn get(&self, position: u64) -> Option<&Record> {
+        self.records
+            .binary_search_by_key(&position, Record::position)
+            .ok()
+            .and_then(|index| self.records.get(index))
+    }
+
+    /// Finds a record by its ID. This scans the journal.
+    #[must_use]
+    pub fn find(&self, id: RecordId) -> Option<&Record> {
+        self.records.iter().find(|record| record.id() == id)
     }
 
     #[must_use]
@@ -70,13 +82,16 @@ impl Journal {
             }
         };
         let timestamp = current_timestamp()?;
-        let record = proposed.commit(timestamp, next_revision);
-        let position = self.records.len() as u64;
+        let position = self.next_position;
+        let record = proposed.commit(self.id, position, timestamp, next_revision);
+        let id = record.id();
         self.records.push(record);
+        self.next_position += 1;
         if let (Some(subject), Some(revision)) = (subject, next_revision) {
             self.revisions.insert(subject, revision);
         }
         Ok(AppendResult {
+            id,
             position,
             revision: next_revision,
         })
@@ -103,13 +118,18 @@ impl Journal {
             .filter(move |record| record.subject() == Some(subject))
     }
 
+    /// Returns up to `max_records` records, starting with the first one at or after `position`.
     pub fn records_by_range(&self, position: u64, max_records: usize) -> &[Record] {
-        let start = position as usize;
-        if start >= self.records.len() {
-            return &[];
-        }
+        let start = self
+            .records
+            .partition_point(|record| record.position() < position);
         let end = start.saturating_add(max_records).min(self.records.len());
         &self.records[start..end]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn skip_positions(&mut self, count: u64) {
+        self.next_position += count;
     }
 }
 
