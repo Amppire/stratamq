@@ -554,14 +554,18 @@ mod tests {
         tracker.grant(demand, 1000);
 
         assert!(tracker.can_deliver(1500));
-        tracker.deduct(10, 500).expect("deduct should succeed");
+        tracker
+            .deduct(10, 500, 1500)
+            .expect("deduct should succeed");
 
         // Zero records remaining -> delivery must halt
         assert_eq!(tracker.remaining_records(), 0);
         assert!(!tracker.can_deliver(1600));
 
         // Replenish records -> delivery resumes
-        tracker.replenish(5, 0).expect("replenish should succeed");
+        tracker
+            .replenish(5, 0, 1600)
+            .expect("replenish should succeed");
         assert!(tracker.can_deliver(1600));
     }
 
@@ -578,7 +582,7 @@ mod tests {
             1000,
         );
 
-        let err = tracker.deduct(6, 100).unwrap_err();
+        let err = tracker.deduct(6, 100, 1000).unwrap_err();
         assert!(matches!(err, DemandError::CreditExceeded { .. }));
     }
 
@@ -588,10 +592,71 @@ mod tests {
         assert!(!tracker.is_window_open());
         assert!(!tracker.can_deliver(1000));
         assert_eq!(
-            tracker.replenish(10, 1024).unwrap_err(),
+            tracker.replenish(10, 1024, 1000).unwrap_err(),
             DemandError::WindowNotOpen
         );
         assert!(!tracker.can_deliver(1000));
+    }
+
+    #[test]
+    fn expired_window_rejects_replenish_and_deduct() {
+        let mut tracker = DemandTracker::new(DemandLimits::default());
+        tracker.grant(
+            DemandMessage {
+                max_records: 10,
+                max_bytes: 4096,
+                wait_ms: 500,
+                continuous: true,
+            },
+            1000,
+        );
+        assert!(tracker.can_deliver(1499));
+        assert!(!tracker.can_deliver(1500));
+        assert_eq!(
+            tracker.replenish(5, 512, 1500).unwrap_err(),
+            DemandError::WindowExpired { deadline: 1500 }
+        );
+        assert_eq!(
+            tracker.deduct(1, 100, 1500).unwrap_err(),
+            DemandError::WindowExpired { deadline: 1500 }
+        );
+    }
+
+    #[test]
+    fn oversized_single_record_makes_forward_progress_then_halts() {
+        let mut tracker = DemandTracker::new(DemandLimits::default());
+        tracker.grant(
+            DemandMessage {
+                max_records: 10,
+                max_bytes: 1000,
+                wait_ms: 0,
+                continuous: true,
+            },
+            1000,
+        );
+
+        // Fresh window allows 1 oversized record (2000 > 1000) to avoid permanent stall
+        assert!(tracker.can_deliver_batch(1000, 1, 2000));
+        assert!(!tracker.can_deliver_batch(1000, 2, 2000));
+        tracker.deduct(1, 2000, 1000).unwrap();
+
+        // Remaining bytes saturated to 0 -> halts until replenished
+        assert_eq!(tracker.remaining_records(), 9);
+        assert_eq!(tracker.remaining_bytes(), 0);
+        assert!(!tracker.can_deliver(1000));
+
+        // Replenish with 1000 bytes -> resets delivered_since_credit so next oversized record can proceed
+        tracker.replenish(0, 1000, 1000).unwrap();
+        assert!(tracker.can_deliver_batch(1000, 1, 2000));
+
+        // Mid-window after a normal delivery, an oversized record does NOT overshoot
+        tracker.deduct(1, 500, 1000).unwrap();
+        assert_eq!(tracker.remaining_bytes(), 500);
+        assert!(!tracker.can_deliver_batch(1000, 1, 2000));
+        assert!(matches!(
+            tracker.deduct(1, 2000, 1000).unwrap_err(),
+            DemandError::CreditExceeded { .. }
+        ));
     }
 
     #[test]
@@ -612,7 +677,7 @@ mod tests {
         );
         // Malicious client tries integer overflow (u32::MAX)
         tracker
-            .replenish(u32::MAX, u32::MAX)
+            .replenish(u32::MAX, u32::MAX, 1000)
             .expect("replenish on open window should succeed");
 
         assert_eq!(tracker.remaining_records(), 1000);

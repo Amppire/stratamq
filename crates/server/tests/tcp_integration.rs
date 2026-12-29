@@ -110,7 +110,8 @@ async fn handshake_publish_batch_demand_and_metadata() {
     let mut receipt_bytes = pub_resp.payload;
     let receipt = PublishResultPayload::decode(&mut receipt_bytes).unwrap();
     assert_eq!(receipt.first_position, 0);
-    assert_eq!(receipt.record_count, 1);
+    assert_eq!(receipt.record_count(), 1);
+    assert_eq!(receipt.record_ids.len(), 1);
 
     // 3. PUBLISH_BATCH (3 records) on stream 2
     let batch = RecordBatchV0 {
@@ -137,7 +138,8 @@ async fn handshake_publish_batch_demand_and_metadata() {
     let mut batch_receipt_bytes = batch_resp.payload;
     let batch_receipt = PublishResultPayload::decode(&mut batch_receipt_bytes).unwrap();
     assert_eq!(batch_receipt.first_position, 1);
-    assert_eq!(batch_receipt.record_count, 3);
+    assert_eq!(batch_receipt.record_count(), 3);
+    assert_eq!(batch_receipt.record_ids.len(), 3);
 
     // 4. DEMAND on stream 3 -> receives DELIVER_BATCH with all 4 records
     let demand = DemandMessage {

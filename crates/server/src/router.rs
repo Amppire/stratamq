@@ -5,7 +5,7 @@ use protocol_core::{
     DEFAULT_MAX_FRAME_BYTES, DemandMessage, Frame, FrameFlags, FrameHeader, Opcode,
     PROTOCOL_VERSION_DRAFT0, ProtocolError, ServerHandshakeConfig, WindowUpdateMessage,
 };
-use strata_journal::{ExpectedRevision, Journal};
+use strata_journal::{Durability, ExpectedRevision, Journal};
 use strata_record::batch::RecordBatchV0;
 use strata_record::compression::CompressionCodec;
 use strata_record::header::{HEADER_LEN, MAX_RECORD_COUNT, MAX_TOTAL_LEN};
@@ -109,32 +109,87 @@ impl BrokerState {
 }
 
 /// Wire payload for `PUBLISH_RESULT (0x0102)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Layout (big-endian):
+/// `commit_ts:u64 | first_position:u64 | durability:u8 | deduplicated:u8 | reserved:u16 |
+///  record_count:u32 | record_ids:[16 bytes * record_count]`
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishResultPayload {
     pub commit_ts: u64,
     pub first_position: u64,
-    pub record_count: u32,
+    pub durability: Durability,
+    pub deduplicated: bool,
+    pub record_ids: Vec<RecordId>,
 }
 
 impl PublishResultPayload {
-    pub const ENCODED_LEN: usize = 20;
+    pub const HEADER_LEN: usize = 24;
+
+    #[must_use]
+    pub fn record_count(&self) -> u32 {
+        self.record_ids.len() as u32
+    }
 
     pub fn encode(&self, dst: &mut BytesMut) {
         dst.put_u64(self.commit_ts);
         dst.put_u64(self.first_position);
-        dst.put_u32(self.record_count);
+        dst.put_u8(self.durability.as_u8());
+        dst.put_u8(if self.deduplicated { 1 } else { 0 });
+        dst.put_u16(0); // reserved
+        dst.put_u32(self.record_ids.len() as u32);
+        for id in &self.record_ids {
+            dst.put_slice(id.as_uuid().as_bytes());
+        }
     }
 
     pub fn decode(src: &mut Bytes) -> Result<Self, ProtocolError> {
-        if src.remaining() < Self::ENCODED_LEN {
+        if src.remaining() < Self::HEADER_LEN {
             return Err(ProtocolError::MalformedPayload(
                 "Truncated PublishResultPayload".into(),
             ));
         }
+        let commit_ts = src.get_u64();
+        let first_position = src.get_u64();
+        let raw_durability = src.get_u8();
+        let durability = Durability::from_u8(raw_durability).ok_or_else(|| {
+            ProtocolError::MalformedPayload(format!("Unknown durability level: {raw_durability}"))
+        })?;
+        let deduplicated = match src.get_u8() {
+            0 => false,
+            1 => true,
+            v => {
+                return Err(ProtocolError::MalformedPayload(format!(
+                    "deduplicated must be 0 or 1, got {v}"
+                )));
+            }
+        };
+        let reserved = src.get_u16();
+        if reserved != 0 {
+            return Err(ProtocolError::MalformedPayload(
+                "reserved bytes must be zero".into(),
+            ));
+        }
+        let count = src.get_u32() as usize;
+        let expected_bytes = count.checked_mul(16).ok_or_else(|| {
+            ProtocolError::MalformedPayload("PublishResult record_count overflow".into())
+        })?;
+        if src.remaining() < expected_bytes {
+            return Err(ProtocolError::MalformedPayload(
+                "Truncated PublishResult record_ids".into(),
+            ));
+        }
+        let mut record_ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut id_bytes = [0u8; 16];
+            src.copy_to_slice(&mut id_bytes);
+            record_ids.push(RecordId::from(Uuid::from_bytes(id_bytes)));
+        }
         Ok(Self {
-            commit_ts: src.get_u64(),
-            first_position: src.get_u64(),
-            record_count: src.get_u32(),
+            commit_ts,
+            first_position,
+            durability,
+            deduplicated,
+            record_ids,
         })
     }
 }
@@ -319,14 +374,21 @@ pub async fn dispatch_frame(
     }
 }
 
-/// Drain deliverable batches for all streams in `session` that have open demand credits.
+/// Drain deliverable batches for all streams in `session` that can receive push delivery.
 /// Called when new records are appended to the journal so waiting/continuous consumers
 /// receive newly published records without sending another `DEMAND` frame.
 pub async fn drain_active_streams(
     broker: &BrokerState,
     session: &Arc<Mutex<SessionState>>,
 ) -> Vec<Frame> {
-    let stream_ids = session.lock().await.active_stream_ids();
+    let now = broker.clock.now_millis();
+    let stream_ids: Vec<u32> = {
+        let sess = session.lock().await;
+        sess.active_stream_ids()
+            .into_iter()
+            .filter(|id| sess.stream(*id).is_some_and(|s| s.demand.can_push(now)))
+            .collect()
+    };
     let mut frames = Vec::new();
     for stream_id in stream_ids {
         frames.extend(drain_deliverable_batch(broker, session, stream_id, 0).await);
@@ -419,9 +481,11 @@ async fn handle_publish(
     let receipt = PublishResultPayload {
         commit_ts,
         first_position: position,
-        record_count: 1,
+        durability: Durability::InMemory,
+        deduplicated: false,
+        record_ids: vec![record_id],
     };
-    let mut buf = BytesMut::with_capacity(PublishResultPayload::ENCODED_LEN);
+    let mut buf = BytesMut::with_capacity(PublishResultPayload::HEADER_LEN + 16);
     receipt.encode(&mut buf);
     build_response_frame(
         Opcode::PublishResult,
@@ -462,28 +526,9 @@ async fn handle_publish_batch(
         );
     }
 
-    if batch.records.is_empty() {
-        let journal = broker.journal.read().await;
-        let receipt = PublishResultPayload {
-            commit_ts: broker.clock.now_millis(),
-            first_position: journal.len() as u64,
-            record_count: 0,
-        };
-        let mut buf = BytesMut::with_capacity(PublishResultPayload::ENCODED_LEN);
-        receipt.encode(&mut buf);
-        return build_response_frame(
-            Opcode::PublishResult,
-            FrameFlags::empty(),
-            stream_id,
-            request_id,
-            buf.freeze(),
-        );
-    }
-
     // Validate all records before committing any to ensure every committed record
     // fits within an uncompressed RecordBatchV0 on delivery.
     let max_batch_bytes = max_delivery_batch_bytes();
-    let mut proposed_records = Vec::with_capacity(batch.records.len());
     for rec in &batch.records {
         let proposed = record_to_proposed(rec);
         let encoded_size = HEADER_LEN.saturating_add(proposed_encoded_entry_len(&proposed));
@@ -496,50 +541,35 @@ async fn handle_publish_batch(
                 ),
             );
         }
-        proposed_records.push(proposed);
     }
 
-    let mut committed_ids = Vec::with_capacity(proposed_records.len());
-    let (first_position, commit_ts, record_count) = {
+    let commit_receipt = {
         let mut journal = broker.journal.write().await;
-        let mut first_pos = None;
-        let mut last_ts = 0u64;
+        match journal.append_batch(&batch, Durability::InMemory) {
+            Ok(receipt) => receipt,
+            Err(err) => return build_error_frame(stream_id, request_id, &err.to_string()),
+        }
+    };
 
-        for proposed in proposed_records {
-            match journal.append(proposed, ExpectedRevision::Any) {
-                Ok(res) => {
-                    if first_pos.is_none() {
-                        first_pos = Some(res.position);
-                    }
-                    let committed = journal
-                        .get(res.position as usize)
-                        .expect("just-appended record exists");
-                    last_ts = committed.timestamp();
-                    committed_ids.push(committed.id());
-                }
-                Err(err) => {
-                    return build_error_frame(stream_id, request_id, &err.to_string());
-                }
+    if !commit_receipt.deduplicated && !commit_receipt.record_ids.is_empty() {
+        {
+            let mut work = broker.work.lock().await;
+            for &id in &commit_receipt.record_ids {
+                work.register(id);
             }
         }
-
-        (first_pos.unwrap_or(0), last_ts, committed_ids.len() as u32)
-    };
-
-    {
-        let mut work = broker.work.lock().await;
-        for id in committed_ids {
-            work.register(id);
-        }
+        broker.notify_journal_updated();
     }
-    broker.notify_journal_updated();
 
     let receipt = PublishResultPayload {
-        commit_ts,
-        first_position,
-        record_count,
+        commit_ts: commit_receipt.commit_ts,
+        first_position: commit_receipt.first_position,
+        durability: commit_receipt.durability,
+        deduplicated: commit_receipt.deduplicated,
+        record_ids: commit_receipt.record_ids,
     };
-    let mut buf = BytesMut::with_capacity(PublishResultPayload::ENCODED_LEN);
+    let mut buf =
+        BytesMut::with_capacity(PublishResultPayload::HEADER_LEN + receipt.record_ids.len() * 16);
     receipt.encode(&mut buf);
     build_response_frame(
         Opcode::PublishResult,
@@ -597,9 +627,10 @@ async fn handle_window_update(
         Err(err) => return vec![build_error_frame(stream_id, request_id, &err.to_string())],
     };
 
+    let now = broker.clock.now_millis();
     {
         let mut sess = session.lock().await;
-        if let Err(err) = sess.replenish_demand(stream_id, update) {
+        if let Err(err) = sess.replenish_demand(stream_id, update, now) {
             return vec![build_error_frame(stream_id, request_id, &err.to_string())];
         }
     }
@@ -620,7 +651,7 @@ async fn drain_deliverable_batch(
     loop {
         let now = broker.clock.now_millis();
 
-        let (start_pos, max_records, max_bytes) = {
+        let (start_pos, max_records, max_bytes, allow_oversized_first) = {
             let sess = session.lock().await;
             let Some(stream) = sess.stream(stream_id) else {
                 break;
@@ -632,6 +663,7 @@ async fn drain_deliverable_batch(
                 stream.next_position,
                 stream.demand.remaining_records().min(batch_record_cap) as usize,
                 stream.demand.remaining_bytes() as usize,
+                stream.demand.delivered_since_credit() == 0,
             )
         };
 
@@ -652,11 +684,23 @@ async fn drain_deliverable_batch(
                     .is_some_and(|d| u32::try_from(d).is_ok());
 
                 if !delta_ok
-                    || used_payload_bytes.saturating_add(rec_payload_bytes) > max_bytes
                     || used_encoded_bytes.saturating_add(rec_encoded_bytes) > max_encoded_bytes
                 {
                     break;
                 }
+
+                let exceeds_demand_bytes =
+                    used_payload_bytes.saturating_add(rec_payload_bytes) > max_bytes;
+                if exceeds_demand_bytes {
+                    // Forward-progress guarantee (#57): allow a single oversized record on a
+                    // fresh credit grant so ordered streams never deadlock permanently.
+                    if selected.is_empty() && allow_oversized_first {
+                        used_payload_bytes = rec_payload_bytes;
+                        selected.push(rec.clone());
+                    }
+                    break;
+                }
+
                 used_payload_bytes = used_payload_bytes.saturating_add(rec_payload_bytes);
                 used_encoded_bytes = used_encoded_bytes.saturating_add(rec_encoded_bytes);
                 selected.push(rec.clone());
@@ -698,7 +742,7 @@ async fn drain_deliverable_batch(
             }
             let delivered_count = records.len() as u32;
             let delivered_bytes = total_bytes as u32;
-            if let Err(err) = stream.demand.deduct(delivered_count, delivered_bytes) {
+            if let Err(err) = stream.demand.deduct(delivered_count, delivered_bytes, now) {
                 frames.push(build_error_frame(stream_id, request_id, &err.to_string()));
                 break;
             }
