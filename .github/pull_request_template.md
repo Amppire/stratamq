@@ -1,34 +1,10 @@
-# [PR Title / Release Title]
-`[High-level summary tagline / Subtitle]`
+## Change
+What problem does this solve? Link the issue.
 
----
+## Scope
+What behavior changes? What is deliberately out of scope?
 
-## 📌 PR Overview
-<!-- Brief overview of the pull request, architectural context, and rationale for changes. -->
-
-### Key Highlights:
-1. **[Component / Subsystem Name]**:
-   - [Specific implementation detail or refactoring]
-   - [Behavioral change or protocol adjustment]
-2. **[Component / Subsystem Name]**:
-   - [Specific implementation detail]
-
----
-
-## 🗂️ Full Commit Log
-
-| Commit | Description |
-|---|---|
-| `[hash]` | [Specific imperative description] |
-
----
-
-## 📊 Release Scope
-- **[X] commits** on `[branch]` targeting `[target-branch]`
-- **[Y] files changed** (+[A] / -[B] net line delta)
-- [Summary sentence of touched crates and documentation]
-
----
-
-## 🚀 Release Impact
-<!-- Explain the impact on system performance, architectural boundaries, reliability, or developer workflows. -->
+## Verification
+- [ ] Workspace tests, formatting and lint pass.
+- [ ] Relevant integration or recovery tests pass (where applicable).
+- [ ] Any changed public guarantees or limits are documented.
