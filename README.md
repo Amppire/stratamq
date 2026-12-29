@@ -5,6 +5,7 @@ StrataMQ is a Rust-native messaging and event-streaming project. Its core design
 **Current goal: a working single-node alpha, not a distributed production broker.** Previous experimental work is preserved solely as historical reference; new development focuses on correctness, a minimal durable storage path, and developer usability.
 
 - [Baseline architecture](docs/architecture.md)
+- [Committed record contract (draft)](docs/record/record-v0.md)
 - [Release roadmap](docs/roadmap.md)
 - [Active GitHub milestones](https://github.com/Amppire/stratamq/milestones)
 
