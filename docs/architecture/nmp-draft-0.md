@@ -188,6 +188,9 @@ DEMAND (0x0210) {
 - Server delivers batches (`DELIVER_BATCH`) decrementing available credits.
 - Client replenishes credits via `WINDOW_UPDATE (0x0211)`.
 - If credits reach zero, delivery halts; memory usage is bounded on both broker and client.
+- **Window Expiry (`wait_ms`)**: `wait_ms == 0` sets no deadline; `wait_ms > 0` sets a deadline at `now + wait_ms`. Once `now >= deadline`, delivery halts and both `deduct` and `WINDOW_UPDATE` return `WindowExpired` until a new `DEMAND` opens a fresh window.
+- **Continuous vs Pull (`continuous`)**: `continuous == true` keeps the stream subscribed to server-pushed `DELIVER_BATCH` frames as new records arrive while credits remain; `continuous == false` performs pull delivery for the current window without unsolicited pushes once a batch has been delivered.
+- **Oversized Record Forward Progress**: To prevent head-of-line stalls when the next record in an ordered stream exceeds `remaining_bytes`, a single record (`records == 1`) is always permitted on a fresh credit grant (`delivered_since_credit == 0`) provided at least 1 record and 1 byte of credit remain; `remaining_bytes` saturates to `0` and delivery halts until replenished. Single-record overshoot is bounded by publish-time admission against `MAX_TOTAL_LEN` (16 MiB).
 
 ---
 

@@ -21,6 +21,7 @@ license = "Apache-2.0"
 authors = ["Haris", "Shaunak"]
 
 [workspace.dependencies]
+bitflags = "2"
 async-trait = "0.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -30,11 +31,14 @@ rand_chacha = "0.10"
 rand_distr = "0.6"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 crc32c = "0.6"
+futures-util = { version = "0.3", features = ["sink"] }
 lz4_flex = "0.11"
+num_enum = "0.7"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 zstd = "0.13"
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v7", "serde"] }
