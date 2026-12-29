@@ -3,8 +3,9 @@
 use std::{collections::HashMap, sync::Arc};
 use thiserror::Error;
 
+use strata_record::batch::{BatchError, RecordBatchV0};
 use strata_record::{ProposedRecord, Record, Subject};
-use strata_types::{Clock, JournalId, SystemClock};
+use strata_types::{Clock, JournalId, RecordId, SystemClock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedRevision {
@@ -29,10 +30,57 @@ pub struct AppendResult {
     pub revision: Option<u64>,
     pub position: u64,
 }
+
+/// Durability boundary achieved for a committed batch.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    InMemory = 0,
+    LocalWal = 1,
+    Replicated = 2,
+}
+
+impl Durability {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::InMemory),
+            1 => Some(Self::LocalWal),
+            2 => Some(Self::Replicated),
+            _ => None,
+        }
+    }
+}
+
+/// Receipt returned after committing a [`RecordBatchV0`] to the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitReceipt {
+    pub first_position: u64,
+    pub commit_ts: u64,
+    pub durability: Durability,
+    pub deduplicated: bool,
+    pub record_ids: Vec<RecordId>,
+    pub committed_subject_revisions: Vec<Option<u64>>,
+}
+
+#[derive(Debug, Error)]
+pub enum BatchAppendError {
+    #[error("batch decode error: {0}")]
+    Batch(#[from] BatchError),
+    #[error("journal append error: {0}")]
+    Append(#[from] AppendError),
+}
+
 pub struct Journal {
     id: JournalId,
     records: Vec<Record>,
     revisions: HashMap<Subject, u64>,
+    idempotency_cache: HashMap<(u64, u32, u64), CommitReceipt>,
     clock: Arc<dyn Clock>,
     /// Timestamp of the most recent record; record timestamps never go below it.
     last_timestamp: u64,
@@ -54,6 +102,7 @@ impl Journal {
             id: JournalId::new(),
             records: Vec::new(),
             revisions: HashMap::new(),
+            idempotency_cache: HashMap::new(),
             clock,
             last_timestamp: 0,
         }
@@ -149,6 +198,106 @@ impl Journal {
         }
         let end = start.saturating_add(max_records).min(self.records.len());
         &self.records[start..end]
+    }
+
+    /// Append a decoded [`RecordBatchV0`] to the journal, enforcing transport-level
+    /// producer idempotency on `(producer_id, producer_epoch, first_sequence)` when
+    /// `producer_id != 0`.
+    ///
+    /// Achieved durability for the in-memory P0 journal is always [`Durability::InMemory`].
+    pub fn append_batch(
+        &mut self,
+        batch: &RecordBatchV0,
+        _requested_durability: Durability,
+    ) -> Result<CommitReceipt, AppendError> {
+        let idempotency_key = if batch.producer_id != 0 {
+            Some((
+                batch.producer_id,
+                batch.producer_epoch,
+                batch.first_sequence,
+            ))
+        } else {
+            None
+        };
+
+        if let Some(key) = idempotency_key
+            && let Some(prior) = self.idempotency_cache.get(&key)
+        {
+            let mut receipt = prior.clone();
+            receipt.deduplicated = true;
+            return Ok(receipt);
+        }
+
+        if batch.records.is_empty() {
+            let receipt = CommitReceipt {
+                first_position: self.records.len() as u64,
+                commit_ts: self.clock.now_millis().max(self.last_timestamp),
+                durability: Durability::InMemory,
+                deduplicated: false,
+                record_ids: Vec::new(),
+                committed_subject_revisions: Vec::new(),
+            };
+            if let Some(key) = idempotency_key {
+                self.idempotency_cache.insert(key, receipt.clone());
+            }
+            return Ok(receipt);
+        }
+
+        let mut first_position = None;
+        let mut commit_ts = 0u64;
+        let mut record_ids = Vec::with_capacity(batch.records.len());
+        let mut committed_subject_revisions = Vec::with_capacity(batch.records.len());
+
+        for rec in &batch.records {
+            let mut proposed = ProposedRecord::new(rec.payload().clone());
+            if let Some(subject) = rec.subject() {
+                proposed = proposed.with_subject(subject.clone());
+            }
+            if let Some(key) = rec.key() {
+                proposed = proposed.with_key(key.clone());
+            }
+            for (name, value) in rec.headers() {
+                proposed = proposed.with_header(name.clone(), value.clone());
+            }
+
+            let res = self.append(proposed, ExpectedRevision::Any)?;
+            if first_position.is_none() {
+                first_position = Some(res.position);
+            }
+            let committed = self
+                .records
+                .get(res.position as usize)
+                .expect("just-appended record exists");
+            commit_ts = committed.timestamp();
+            record_ids.push(committed.id());
+            committed_subject_revisions.push(res.revision);
+        }
+
+        let receipt = CommitReceipt {
+            first_position: first_position.unwrap_or(0),
+            commit_ts,
+            durability: Durability::InMemory,
+            deduplicated: false,
+            record_ids,
+            committed_subject_revisions,
+        };
+
+        if let Some(key) = idempotency_key {
+            self.idempotency_cache.insert(key, receipt.clone());
+        }
+
+        Ok(receipt)
+    }
+
+    /// Decode raw `RecordBatchV0` wire bytes (validating header bounds and CRC32C)
+    /// and append the batch to the journal.
+    pub fn append_batch_bytes(
+        &mut self,
+        raw_bytes: &[u8],
+        requested_durability: Durability,
+    ) -> Result<CommitReceipt, BatchAppendError> {
+        let batch = RecordBatchV0::decode(raw_bytes)?;
+        Ok(self.append_batch(&batch, requested_durability)?)
     }
 }
 
@@ -322,5 +471,70 @@ mod tests {
         let subject = subject("subject");
         let records: Vec<_> = journal.records_by_subject(&subject).collect();
         assert_eq!(records.len(), 3);
+    }
+
+    #[test]
+    fn append_batch_deduplicates_duplicate_producer_sequence() {
+        use strata_record::compression::CompressionCodec;
+
+        let (mut journal, _clock) = mock_journal(5_000);
+        let batch = RecordBatchV0 {
+            producer_id: 42,
+            producer_epoch: 1,
+            first_sequence: 100,
+            first_timestamp: 5_000,
+            is_transactional: false,
+            records: vec![
+                proposed("orders.1").commit(5_000, None),
+                proposed("orders.1").commit(5_001, None),
+            ],
+        };
+        let wire = batch.encode(CompressionCodec::None).unwrap();
+
+        let first = journal
+            .append_batch_bytes(&wire, Durability::InMemory)
+            .unwrap();
+        assert!(!first.deduplicated);
+        assert_eq!(first.durability, Durability::InMemory);
+        assert_eq!(first.record_ids.len(), 2);
+        assert_eq!(first.committed_subject_revisions, vec![Some(0), Some(1)]);
+        assert_eq!(journal.len(), 2);
+
+        // Retrying the same (producer_id, epoch, first_sequence) returns prior receipt
+        let retry = journal
+            .append_batch_bytes(&wire, Durability::InMemory)
+            .unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(retry.first_position, first.first_position);
+        assert_eq!(retry.commit_ts, first.commit_ts);
+        assert_eq!(retry.record_ids, first.record_ids);
+        assert_eq!(journal.len(), 2);
+    }
+
+    #[test]
+    fn append_batch_bytes_rejects_corrupted_crc32c() {
+        use strata_record::compression::CompressionCodec;
+
+        let mut journal = Journal::new();
+        let batch = RecordBatchV0 {
+            producer_id: 1,
+            producer_epoch: 0,
+            first_sequence: 0,
+            first_timestamp: 1_000,
+            is_transactional: false,
+            records: vec![ProposedRecord::new("hello").commit(1_000, None)],
+        };
+        let mut wire = batch.encode(CompressionCodec::None).unwrap();
+        let last = wire.len() - 1;
+        wire[last] ^= 0xFF;
+
+        let err = journal
+            .append_batch_bytes(&wire, Durability::InMemory)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BatchAppendError::Batch(BatchError::ChecksumMismatch)
+        ));
+        assert!(journal.is_empty());
     }
 }
