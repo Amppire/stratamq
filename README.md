@@ -2,7 +2,7 @@
 
 StrataMQ is a Rust-native messaging and event-streaming project. Its core design is a common immutable journal with stream (cursor-based) and work (lease-based) subscriptions, so applications can use durable streaming, replay and task delivery without separate authoritative payload stores.
 
-**Current goal: a working single-node alpha, not a distributed production broker.** Existing experimental work is preserved while the new development track focuses on correctness, a minimal durable storage path, and developer usability.
+**Current goal: a working single-node alpha, not a distributed production broker.** Previous experimental work is preserved solely as historical reference; new development focuses on correctness, a minimal durable storage path, and developer usability.
 
 - [Baseline architecture](docs/architecture.md)
 - [Release roadmap](docs/roadmap.md)
@@ -10,7 +10,7 @@ StrataMQ is a Rust-native messaging and event-streaming project. Its core design
 
 ## Development
 
-`dev` is the baseline integration branch; branch from it for new work. `experimental` preserves previous work and existing pull requests. `main` is the existing stable lineage. Verified implementations will be ported selectively as part of #63; the initial dev branch does not yet contain all experimental functionality.
+`dev` is the baseline integration branch; branch from it for new work. `main` is the sole inherited implementation baseline. `experimental` and its pull requests are historical references only; do not merge, cherry-pick or copy their implementations into `dev`. Implement all new work independently on this track. #63 establishes the starting workspace and checks.
 
 Use the Rust toolchain in `rust-toolchain.toml`:
 ```sh
