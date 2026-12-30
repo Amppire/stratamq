@@ -10,7 +10,7 @@ The record types used across StrataMQ. This README describes what the crate does
 | `Record` | `src/record.rs` | A record with its ID, journal ID, position and timestamp. It has no setters, so it can't be changed after it is created. |
 | `RecordParts` | `src/record.rs` | Every field of an existing record, used to rebuild it. |
 | `Subject` | `src/subject.rs` | The name of what a record is about. It wraps a string and does no validation. |
-| `RecordError` | `src/error.rs` | Why a record could not be rebuilt. |
+| `RecordError` | `src/error.rs` | Why a record could not be created or rebuilt. |
 
 `RecordId` and `JournalId` come from `strata-types`.
 
@@ -26,19 +26,21 @@ let proposed = ProposedRecord::new("paid")
     .with_header("source", "checkout");
 
 // The journal normally does this step.
-let record = proposed.commit(JournalId::new(), 0, 1_767_000_000_000, Some(0));
+let record = proposed
+    .commit(JournalId::new(), 0, 1_767_000_000_000, Some(0))
+    .unwrap();
 
 assert_eq!(record.subject().map(Subject::as_str), Some("order-123"));
 assert_eq!(record.revision(), Some(0));
 ```
 
-`commit(journal_id, position, timestamp, revision)` uses up the proposed record, generates a new UUIDv7 `RecordId` and returns a `Record`.
+`commit(journal_id, position, timestamp, revision)` uses up the proposed record, generates a new UUIDv7 `RecordId` and returns a `Record`. It returns a `RecordError` if there is a subject without a revision, or a revision without a subject.
 
-The caller supplies the other values, and `commit` does not check them. In practice `Journal::append` in `strata-journal` calls it with its own ID, its next position, the system clock in milliseconds since the Unix epoch and the next revision for the subject. Records without a subject get no revision.
+The caller supplies the other values. In practice `Journal::append` in `strata-journal` calls it with its own ID, its next position, the system clock in milliseconds since the Unix epoch and the next revision for the subject. Records without a subject get no revision.
 
 ## How a saved record is rebuilt
 
-`Record::from_parts(parts)` takes a `RecordParts` with every field, including the original ID, and returns the same record. It never generates an ID. It returns a `RecordError` if there is a subject without a revision, or a revision without a subject.
+`Record::from_parts(parts)` takes a `RecordParts` with every field, including the original ID, and returns the same record. It never generates an ID, and it applies the same subject and revision check as `commit`.
 
 ## `Record` fields
 

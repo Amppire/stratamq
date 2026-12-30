@@ -1,6 +1,6 @@
 # Committed record contract
 
-Status: draft for [#32](https://github.com/Amppire/stratamq/issues/32). It defines what a record is, how it is identified, and what the network and disk formats must preserve. It describes the target behavior; the code on `dev` does not implement all of it yet (see [Changes needed in the code](#changes-needed-in-the-code)).
+Status: draft for [#32](https://github.com/Amppire/stratamq/issues/32). It defines what a record is, how it is identified, and what the network and disk formats must preserve. It describes the target behavior. The in-memory part is implemented; [Implementation status](#implementation-status) lists what is not.
 
 ## Terms
 
@@ -35,7 +35,7 @@ This document avoids the word "committed" for either moment, because the issue a
 ### Position
 
 4. Each journal numbers its own records. A position only has meaning together with its journal ID.
-5. Positions only increase and are never reused, including after a crash or retention. Gaps are therefore valid, and consumers must not assume that positions are consecutive.
+5. Positions only increase and are never reused, including after a crash or retention. Gaps are therefore valid, and consumers must not assume that positions are consecutive. For now, reading from a skipped position moves on to the next record.
 
 ### Time
 
@@ -84,27 +84,35 @@ These are differences between the rules above and the existing documents. They a
 ## Open questions
 
 - **Failed saves, retries and crash handling.** Deferred. This includes what happens when a save keeps failing. The direction discussed so far is that the broker retries the save.
-- **Reading from a gap.** What a consumer gets when it starts from a position that was skipped.
 
 ## Left to other issues
 
 - How positions stay unique after a crash, which needs something saved ahead of time: #37 and #38.
-- Whether finding by ID uses an index or a scan: decided when it is implemented.
+- Whether finding by ID needs an index: the in-memory journal scans for now.
 - Recognizing a publisher's retry as a duplicate: #65. Until then, publishing again creates a new record with a new ID.
 
-## Changes needed in the code
+## Implementation status
 
-- `Journal::append` returns the ID as well as the position and revision.
-- Records carry their journal ID and position. Position can no longer be the index in the journal's `Vec`.
-- Stream reads advance from the last record's position. Today `StreamState::fetch` adds the number of records it read, which is wrong once there are gaps.
-- A saved record can be rebuilt with its existing ID. Today the only public way to create a `Record` is `ProposedRecord::commit`, which always generates a new one.
-- The journal supports finding a record by ID.
+Implemented, in memory only:
+
+- `Journal::append` returns the ID, position and revision.
+- Records carry their journal ID and position. Positions come from a counter, not from the record's index in the journal.
+- Journal and stream reads handle position gaps.
+- `Record::from_parts` rebuilds a record with its existing ID.
+- `Journal::find` finds a record by ID by scanning the journal.
+
+Not implemented yet:
+
+- The network and disk formats, including converting IDs between text and raw bytes.
+- Saving records, and sending the receipt only after the save (rule 9).
+- Keeping IDs and positions across a restart.
+- The expired-position error (rule 12), which depends on retention (#33 and #43).
 
 ## Acceptance criteria for #32
 
 | Criterion | Status |
 | --- | --- |
-| Same ID on receipt, delivery, replay and recovery | Rule defined here, subject to conflict 1; needs code |
+| Same ID on receipt, delivery, replay and recovery | Tested in memory for receipt, delivery, replay and rebuilding a record; recovery needs #37 and #38 and is subject to conflict 1 |
 | Publish and committed/delivery representations documented | Covered here at field level; byte layouts belong to #10, #38 and #42 |
 | Stored ID survives segment roll/restart | Cannot be tested until #37 and #38 exist |
-| Identity tests assert equality, not just content | Needs code |
+| Identity tests assert equality, not just content | Done for the in-memory code |

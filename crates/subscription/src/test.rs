@@ -162,8 +162,12 @@ fn delivery_and_replay_return_the_receipt_id() {
 fn stream_advances_past_position_gaps() {
     let journal_id = JournalId::new();
     let records = [
-        ProposedRecord::new("first").commit(journal_id, 0, 1, None),
-        ProposedRecord::new("second").commit(journal_id, 4, 2, None),
+        ProposedRecord::new("first")
+            .commit(journal_id, 0, 1, None)
+            .unwrap(),
+        ProposedRecord::new("second")
+            .commit(journal_id, 4, 2, None)
+            .unwrap(),
     ];
 
     let mut stream = StreamState::new();

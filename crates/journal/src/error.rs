@@ -1,4 +1,5 @@
 use crate::ExpectedRevision;
+use strata_record::RecordError;
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -12,4 +13,6 @@ pub enum AppendError {
     RevisionWithoutSubject,
     #[error("System time is before the UNIX epoch")]
     InvalidSystemTime,
+    #[error(transparent)]
+    InvalidRecord(#[from] RecordError),
 }

@@ -1,4 +1,4 @@
-use crate::{Record, RecordParts, Subject};
+use crate::{Record, RecordError, RecordParts, Subject};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use strata_types::{JournalId, RecordId};
@@ -62,16 +62,16 @@ impl ProposedRecord {
 
     /// Turns this proposal into a record and gives it a new ID.
     ///
+    /// Returns an error unless the subject and revision are both present or both absent.
     /// To rebuild a record that already has an ID, use [`Record::from_parts`].
-    #[must_use]
     pub fn commit(
         self,
         journal_id: JournalId,
         position: u64,
         timestamp: u64,
         revision: Option<u64>,
-    ) -> Record {
-        Record::new(RecordParts {
+    ) -> Result<Record, RecordError> {
+        Record::from_parts(RecordParts {
             id: RecordId::new(),
             journal_id,
             position,

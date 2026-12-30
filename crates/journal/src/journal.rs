@@ -83,7 +83,7 @@ impl Journal {
         };
         let timestamp = current_timestamp()?;
         let position = self.next_position;
-        let record = proposed.commit(self.id, position, timestamp, next_revision);
+        let record = proposed.commit(self.id, position, timestamp, next_revision)?;
         let id = record.id();
         self.records.push(record);
         self.next_position += 1;

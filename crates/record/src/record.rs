@@ -31,21 +31,6 @@ pub struct RecordParts {
 }
 
 impl Record {
-    #[must_use]
-    pub(crate) fn new(parts: RecordParts) -> Self {
-        Self {
-            id: parts.id,
-            journal_id: parts.journal_id,
-            position: parts.position,
-            timestamp: parts.timestamp,
-            subject: parts.subject,
-            revision: parts.revision,
-            key: parts.key,
-            headers: parts.headers,
-            payload: parts.payload,
-        }
-    }
-
     /// Rebuilds a record that was already accepted, keeping its original ID.
     ///
     /// Returns an error unless the subject and revision are both present or both absent.
@@ -53,7 +38,17 @@ impl Record {
         match (&parts.subject, parts.revision) {
             (Some(_), None) => Err(RecordError::MissingRevision),
             (None, Some(_)) => Err(RecordError::RevisionWithoutSubject),
-            _ => Ok(Self::new(parts)),
+            _ => Ok(Self {
+                id: parts.id,
+                journal_id: parts.journal_id,
+                position: parts.position,
+                timestamp: parts.timestamp,
+                subject: parts.subject,
+                revision: parts.revision,
+                key: parts.key,
+                headers: parts.headers,
+                payload: parts.payload,
+            }),
         }
     }
 
