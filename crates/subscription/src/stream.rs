@@ -28,9 +28,16 @@ impl StreamState {
 
     pub fn fetch<'a>(&mut self, journal: &'a Journal, max_records: usize) -> &'a [Record] {
         let records = journal.records_by_range(self.next_position, max_records);
-        self.next_position += records.len() as u64;
+        self.advance_past(records);
         records
     }
+
+    pub(crate) fn advance_past(&mut self, records: &[Record]) {
+        if let Some(last) = records.last() {
+            self.next_position = last.position() + 1;
+        }
+    }
+
     pub fn commit(&mut self) {
         self.committed_position = self.next_position;
     }

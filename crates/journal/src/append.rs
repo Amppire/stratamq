@@ -1,3 +1,5 @@
+use strata_types::RecordId;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedRevision {
     Any,
@@ -7,6 +9,7 @@ pub enum ExpectedRevision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendResult {
-    pub revision: Option<u64>,
+    pub id: RecordId,
     pub position: u64,
+    pub revision: Option<u64>,
 }

@@ -1,7 +1,7 @@
-use crate::{Record, Subject};
+use crate::{Record, RecordError, RecordParts, Subject};
 use bytes::Bytes;
 use std::collections::BTreeMap;
-use strata_types::RecordId;
+use strata_types::{JournalId, RecordId};
 
 #[derive(Debug, Clone)]
 pub struct ProposedRecord {
@@ -60,16 +60,27 @@ impl ProposedRecord {
         &self.payload
     }
 
-    #[must_use]
-    pub fn commit(self, timestamp: u64, revision: Option<u64>) -> Record {
-        Record::new(
-            RecordId::new(),
+    /// Turns this proposal into a record and gives it a new ID.
+    ///
+    /// Returns an error unless the subject and revision are both present or both absent.
+    /// To rebuild a record that already has an ID, use [`Record::from_parts`].
+    pub fn commit(
+        self,
+        journal_id: JournalId,
+        position: u64,
+        timestamp: u64,
+        revision: Option<u64>,
+    ) -> Result<Record, RecordError> {
+        Record::from_parts(RecordParts {
+            id: RecordId::new(),
+            journal_id,
+            position,
             timestamp,
-            self.subject,
+            subject: self.subject,
             revision,
-            self.key,
-            self.headers,
-            self.payload,
-        )
+            key: self.key,
+            headers: self.headers,
+            payload: self.payload,
+        })
     }
 }
